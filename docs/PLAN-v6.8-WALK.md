@@ -17,6 +17,13 @@ RenderPriority: Character=300, Last=2000, เรา binds 3000
 CFG ใหม่: JoyHoldPriority=3000 / JoyUseHeartbeat=true / JoyUsePreSim=false / JoyCalibTimeout=8
 CFG เพิ่มจาก P3: JoyTurnRateDeg=240 / ArriveDeadband=3.5 / ArriveSlowDist=8 / BehindHystIn=6 / BehindHystOut=14 / SafeZoneExitMargin=15 / PathGoalDriftEngaged=22 / DetourCooldown=6 / RecalibBackoffBase=30
 
+## P3B hotfix (ตายแล้ว rejoin + ขยายการค้นหา)
+- ตาย → hook Humanoid.Died ยิงรีโมต `Respawn` (fallback `Reset`) ทันที + cooldown 5 วิ
+- CharacterRemoving: เลื่อน rejoin 25 → 60 วิ และถ้าเพิ่งขอ Respawn (<45 วิ) จะไม่ rejoin
+- ขยาย BossKeywords (+QUEEN/WASP/BEE/SCORPION/BEETLE/SPIDER/CENTIPEDE/KING/ALPHA/ELITE/MYTHIC/LEGEND/ANCIENT)
+- เพิ่ม BuffKeywords (buff/orb/crystal/potion/boost/relic/x2) + WorldIndex.buffs + โรมมิ่งจะเดินไปเก็บบัฟ/orb ที่ใกล้ที่สุด (≤250 สตัด, ไม่อยู่ใน safe zone, ไม่ตอนหนีบอส)
+- Telemetry: print รายชื่อรีโมตทั้งหมดใน `ReplicatedStorage.AntRemotes` ตอนโหลด ไว้หารีโมตคำสั่งที่ใช้ประโยชน์
+
 ทุกเฟสต้องทิ้งรอย `-- [WALK68:Pn]` ในไฟล์ และเพิ่มแถวใน `docs/HANDOFF.md` อัตโนมัติ
 
 ## Gate ก่อนรันจริง

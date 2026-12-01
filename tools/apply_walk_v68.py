@@ -8,6 +8,7 @@ import sys
 
 MARK = "-- [WALK68:P1]"
 MARK3 = "-- [WALK68:P3]"
+MARK3B = "-- [WALK68:P3B]"
 
 CFG_KEYS = """    JoyHoldPriority = 3000,
     JoyUseHeartbeat = true,
@@ -351,6 +352,87 @@ def patch_p3(src):
         raise ValueError("[FAIL] P3 sanity: required markers missing")
     return src
 
+def patch_p3b(src):
+    if MARK3B in src:
+        return src
+    steps = [
+        (
+            "    behindMode = false, lastDetour = 0, recalibFails = 0,",
+            "    behindMode = false, lastDetour = 0, recalibFails = 0, lastRespawnReq = 0,",
+            "S fields",
+        ),
+        (
+            "    RebirthKeywords = { \"REBIRTH\" },",
+            "    RebirthKeywords = { \"REBIRTH\" },\n    BuffKeywords = { \"buff\", \"orb\", \"crystal\", \"potion\", \"boost\", \"relic\", \"x2\" },",
+            "CFG BuffKeywords",
+        ),
+        (
+            "    cfg.RebirthKeywords = normalizeKeywords(cfg.RebirthKeywords)",
+            "    cfg.RebirthKeywords = normalizeKeywords(cfg.RebirthKeywords)\n    cfg.BuffKeywords = normalizeKeywords(cfg.BuffKeywords)",
+            "CFG BuffKeywords clamp",
+        ),
+        (
+            "    BossKeywords = { \"HORNET\", \"TITAN\", \"GOLDEN_MANTIS\", \"ORCHID_MANTIS\", \"MEGA\", \"STANKING\", \"GIANT\", \"ANTEATER\", \"MANTIS\" },",
+            "    BossKeywords = { \"HORNET\", \"TITAN\", \"GOLDEN_MANTIS\", \"ORCHID_MANTIS\", \"MEGA\", \"STANKING\", \"GIANT\", \"ANTEATER\", \"MANTIS\", \"QUEEN\", \"WASP\", \"BEE\", \"SCORPION\", \"BEETLE\", \"SPIDER\", \"CENTIPEDE\", \"KING\", \"ALPHA\", \"ELITE\", \"MYTHIC\", \"LEGEND\", \"ANCIENT\" },",
+            "BossKeywords widening",
+        ),
+        (
+            "local WorldIndex = { enemies = {}, safeZones = {} }",
+            "local WorldIndex = { enemies = {}, safeZones = {}, buffs = {} }",
+            "WorldIndex buffs",
+        ),
+        (
+            "local function indexRemove(inst)\n    WorldIndex.enemies[inst] = nil\n    WorldIndex.safeZones[inst] = nil\nend",
+            "local function indexRemove(inst)\n    WorldIndex.enemies[inst] = nil\n    WorldIndex.safeZones[inst] = nil\n    WorldIndex.buffs[inst] = nil\nend",
+            "indexRemove buffs",
+        ),
+        (
+            "    elseif inst:IsA(\"BasePart\") then\n        if matchKeyword(string.lower(inst.Name), CFG.SafeKeywords) then WorldIndex.safeZones[inst] = true end\n    end\nend",
+            "    elseif inst:IsA(\"BasePart\") then\n        if matchKeyword(string.lower(inst.Name), CFG.SafeKeywords) then WorldIndex.safeZones[inst] = true end\n    end\n    -- [WALK68:P3B] เก็บ index บัฟ/orb เพื่อใช้เดินไปเก็บตอนหาเป้าไม่ได้\n    if matchKeyword(string.lower(inst.Name), CFG.BuffKeywords or {}) then WorldIndex.buffs[inst] = true end\nend",
+            "indexCandidate buffs",
+        ),
+        (
+            "    S.safeZones, S.targets = safe, targets",
+            "    local buffs = {}\n    for inst in pairs(WorldIndex.buffs) do\n        if not inst.Parent then WorldIndex.buffs[inst] = nil else\n            local pos = getPosition(inst)\n            if pos and (pos - origin).Magnitude <= 400 then table.insert(buffs, { pos = pos }) end\n        end\n    end\n    S.buffs = buffs\n    S.safeZones, S.targets = safe, targets",
+            "scanTargets buffs",
+        ),
+        (
+            "    local feetY = hrp.Position.Y - hrp.Size.Y * 0.5 - (hum and hum.HipHeight or 2)\n    local now = os.clock()",
+            "    local feetY = hrp.Position.Y - hrp.Size.Y * 0.5 - (hum and hum.HipHeight or 2)\n    local now = os.clock()\n    -- [WALK68:P3B] มีบัฟ/orb ใกล้ๆ → เดินไปเก็บก่อน (ไม่หนี ไม่อยู่ใน safe zone)\n    local bestBuff, bestBD\n    for _, b in ipairs(S.buffs or {}) do\n        local d = (b.pos - hrp.Position).Magnitude\n        if d <= 250 and not isSafeZoneAt(b.pos, 12)\n            and (not S.fleeFrom or now >= S.fleeUntil or (b.pos - S.fleeFrom).Magnitude > 60) then\n            if not bestBD or d < bestBD then bestBuff, bestBD = b.pos, d end\n        end\n    end\n    if bestBuff then return bestBuff end",
+            "pickRoamPoint buff preference",
+        ),
+        (
+            "connect(player.CharacterAdded, function()\n    JOY.gen += 1\n    JOY_LAST_DIR = Vector3.zero",
+            "-- [WALK68:P3B] ตาย → ขอ Respawn ผ่านรีโมตทันที (เกมไม่ respawn ให้เร็ว จน script เข้าใจว่าหลุดแล้ว rejoin)\nlocal function requestRespawn(reason)\n    local now = os.clock()\n    if now - (S.lastRespawnReq or 0) < 5 then return end\n    S.lastRespawnReq = now\n    warn(\"[NEWTJ] Respawn requested (\" .. tostring(reason) .. \")\")\n    if not fire(\"Respawn\") then fire(\"Reset\") end\nend\n\nconnect(player.CharacterAdded, function()\n    JOY.gen += 1\n    JOY_LAST_DIR = Vector3.zero",
+            "requestRespawn def",
+        ),
+        (
+            "    rigChar, rigHum, rigRoot = nil, nil, nil\nend)",
+            "    rigChar, rigHum, rigRoot = nil, nil, nil\n    local c0 = player.Character\n    local h0 = c0 and c0:FindFirstChildOfClass(\"Humanoid\")\n    if h0 then\n        connect(h0.Died, function() requestRespawn(\"died\") end)\n    end\nend)",
+            "Died hook (respawn)",
+        ),
+        (
+            "    task.wait(1.2)\n    calibrateJoy()\nend)",
+            "    task.wait(1.2)\n    calibrateJoy()\n    local c1, h1 = getChar()\n    if h1 then\n        connect(h1.Died, function() requestRespawn(\"died\") end)\n    end\nend)",
+            "Died hook (initial)",
+        ),
+        (
+            "connect(player.CharacterRemoving, function()\n    task.delay(25, function()\n        if S.running and not player.Character and CFG.AutoRejoin then\n            tryRejoin(\"character missing too long\")\n        end\n    end)\nend)",
+            "connect(player.CharacterRemoving, function()\n    -- [WALK68:P3B] เลื่อน 25 → 60 วิ และถ้าเพิ่งขอ Respawn ไป ให้รอก่อนตัดสิน rejoin\n    task.delay(60, function()\n        if S.running and not player.Character and CFG.AutoRejoin\n            and os.clock() - (S.lastRespawnReq or 0) > 45 then\n            tryRejoin(\"character missing too long\")\n        end\n    end)\nend)",
+            "rejoin delay + guard",
+        ),
+        (
+            "if CFG.AutoStart then setFullAuto(true) end",
+            "-- [WALK68:P3B] telemetry: รายชื่อรีโมตใน AntRemotes ทั้งหมด (ดู log หารีโมตคำสั่งที่ใช้ประโยชน์ได้)\ntask.spawn(function()\n    local folder = ReplicatedStorage:FindFirstChild(\"AntRemotes\")\n    if not folder then return end\n    local names = {}\n    for _, r in ipairs(folder:GetChildren()) do\n        names[#names + 1] = r.Name .. \"(\" .. r.ClassName .. \")\"\n    end\n    print(\"[NEWTJ] AntRemotes: \" .. table.concat(names, \", \"))\nend)\n\nif CFG.AutoStart then setFullAuto(true) end",
+            "AntRemotes telemetry",
+        ),
+    ]
+    for old, new, label in steps:
+        src = replace_exact(src, old, new, label)
+    if MARK3B not in src or "local function requestRespawn" not in src:
+        raise ValueError("[FAIL] P3B sanity: required markers missing")
+    return src
+
 def patch_p1(src):
     if MARK in src:
         return src
@@ -381,11 +463,11 @@ def patch_p1(src):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", required=True, choices=("p1", "p2", "p3", "p4", "p5", "p6"))
+    ap.add_argument("--phase", required=True, choices=("p1", "p2", "p3", "p3b", "p4", "p5", "p6"))
     ap.add_argument("--file", default="Main.lua")
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
-    patchers = {"p1": patch_p1, "p3": patch_p3}
+    patchers = {"p1": patch_p1, "p3": patch_p3, "p3b": patch_p3b}
     patch = patchers.get(args.phase)
     if patch is None:
         print(f"[TODO] phase {args.phase} is not implemented yet")

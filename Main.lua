@@ -84,10 +84,11 @@ local CFG = {
     EvolveInterval = 8.0, RebirthInterval = 3.0, RebirthScan = 3.0,
     -- ===== KEYWORDS =====
     MobKeywords = {},
-    BossKeywords = { "HORNET", "TITAN", "GOLDEN_MANTIS", "ORCHID_MANTIS", "MEGA", "STANKING", "GIANT", "ANTEATER", "MANTIS" },
+    BossKeywords = { "HORNET", "TITAN", "GOLDEN_MANTIS", "ORCHID_MANTIS", "MEGA", "STANKING", "GIANT", "ANTEATER", "MANTIS", "QUEEN", "WASP", "BEE", "SCORPION", "BEETLE", "SPIDER", "CENTIPEDE", "KING", "ALPHA", "ELITE", "MYTHIC", "LEGEND", "ANCIENT" },
     EventKeywords = { "TREASURE_HUNT" },
     SafeKeywords = { "safe", "spawn", "shield", "lobby", "base", "shop", "npc", "villager", "merchant", "quest", "home" },
     RebirthKeywords = { "REBIRTH" },
+    BuffKeywords = { "buff", "orb", "crystal", "potion", "boost", "relic", "x2" },
 }
 
 local function clampNumber(value, minimum, maximum, fallback)
@@ -171,6 +172,7 @@ local function validateConfig(cfg)
     cfg.EventKeywords = normalizeKeywords(cfg.EventKeywords)
     cfg.SafeKeywords = normalizeKeywords(cfg.SafeKeywords)
     cfg.RebirthKeywords = normalizeKeywords(cfg.RebirthKeywords)
+    cfg.BuffKeywords = normalizeKeywords(cfg.BuffKeywords)
     return cfg
 end
 
@@ -212,7 +214,7 @@ local S = {
     lastPower = nil, lastPowerTime = 0, powerStallLevel = 0, powerGraceUntil = 0,
     okReb = 0, failReb = 0, rejoinCount = 0,
     lastCalib = 0, roamLastDir = nil,
-    behindMode = false, lastDetour = 0, recalibFails = 0,
+    behindMode = false, lastDetour = 0, recalibFails = 0, lastRespawnReq = 0,
 }
 
 local conns = {}
@@ -449,6 +451,15 @@ local function calibrateJoy()
     return JOY.channel
 end
 
+-- [WALK68:P3B] ตาย → ขอ Respawn ผ่านรีโมตทันที (เกมไม่ respawn ให้เร็ว จน script เข้าใจว่าหลุดแล้ว rejoin)
+local function requestRespawn(reason)
+    local now = os.clock()
+    if now - (S.lastRespawnReq or 0) < 5 then return end
+    S.lastRespawnReq = now
+    warn("[NEWTJ] Respawn requested (" .. tostring(reason) .. ")")
+    if not fire("Respawn") then fire("Reset") end
+end
+
 connect(player.CharacterAdded, function()
     JOY.gen += 1
     JOY_LAST_DIR = Vector3.zero
@@ -456,15 +467,21 @@ connect(player.CharacterAdded, function()
     JOY.dir = Vector3.zero
     JOY.channel = "NONE"
     rigChar, rigHum, rigRoot = nil, nil, nil
+    local c0 = player.Character
+    local h0 = c0 and c0:FindFirstChildOfClass("Humanoid")
+    if h0 then
+        connect(h0.Died, function() requestRespawn("died") end)
+    end
 end)
 
 
 -- ===================== WORLD INDEX =====================
-local WorldIndex = { enemies = {}, safeZones = {} }
+local WorldIndex = { enemies = {}, safeZones = {}, buffs = {} }
 
 local function indexRemove(inst)
     WorldIndex.enemies[inst] = nil
     WorldIndex.safeZones[inst] = nil
+    WorldIndex.buffs[inst] = nil
 end
 
 local function indexCandidate(inst)
@@ -483,6 +500,8 @@ local function indexCandidate(inst)
     elseif inst:IsA("BasePart") then
         if matchKeyword(string.lower(inst.Name), CFG.SafeKeywords) then WorldIndex.safeZones[inst] = true end
     end
+    -- [WALK68:P3B] เก็บ index บัฟ/orb เพื่อใช้เดินไปเก็บตอนหาเป้าไม่ได้
+    if matchKeyword(string.lower(inst.Name), CFG.BuffKeywords or {}) then WorldIndex.buffs[inst] = true end
 end
 
 task.spawn(function()
@@ -532,6 +551,14 @@ local function scanTargets()
             end
         end
     end
+    local buffs = {}
+    for inst in pairs(WorldIndex.buffs) do
+        if not inst.Parent then WorldIndex.buffs[inst] = nil else
+            local pos = getPosition(inst)
+            if pos and (pos - origin).Magnitude <= 400 then table.insert(buffs, { pos = pos }) end
+        end
+    end
+    S.buffs = buffs
     S.safeZones, S.targets = safe, targets
 end
 
@@ -777,6 +804,16 @@ local function pickRoamPoint()
     local _, hum, hrp = getChar(); if not hrp then return nil end
     local feetY = hrp.Position.Y - hrp.Size.Y * 0.5 - (hum and hum.HipHeight or 2)
     local now = os.clock()
+    -- [WALK68:P3B] มีบัฟ/orb ใกล้ๆ → เดินไปเก็บก่อน (ไม่หนี ไม่อยู่ใน safe zone)
+    local bestBuff, bestBD
+    for _, b in ipairs(S.buffs or {}) do
+        local d = (b.pos - hrp.Position).Magnitude
+        if d <= 250 and not isSafeZoneAt(b.pos, 12)
+            and (not S.fleeFrom or now >= S.fleeUntil or (b.pos - S.fleeFrom).Magnitude > 60) then
+            if not bestBD or d < bestBD then bestBuff, bestBD = b.pos, d end
+        end
+    end
+    if bestBuff then return bestBuff end
     -- v6.5: หมุนทิศแบบ golden angle 28 ทิศ/รอบ + จำทิศล่าสุด (roamLastDir)
     -- กันสุ่มซ้ำทิศเดิมจนเดินวนไม่ยอมไป bug / ไปถึงจุด
     local GOLD = math.pi * (3 - math.sqrt(5)) -- ~2.399 rad : ทิศไม่ซ้ำกันเลยใน 28 ทิศ
@@ -1371,8 +1408,10 @@ task.spawn(function()
 end)
 
 connect(player.CharacterRemoving, function()
-    task.delay(25, function()
-        if S.running and not player.Character and CFG.AutoRejoin then
+    -- [WALK68:P3B] เลื่อน 25 → 60 วิ และถ้าเพิ่งขอ Respawn ไป ให้รอก่อนตัดสิน rejoin
+    task.delay(60, function()
+        if S.running and not player.Character and CFG.AutoRejoin
+            and os.clock() - (S.lastRespawnReq or 0) > 45 then
             tryRejoin("character missing too long")
         end
     end)
@@ -1387,6 +1426,21 @@ task.spawn(function()
     end
     task.wait(1.2)
     calibrateJoy()
+    local c1, h1 = getChar()
+    if h1 then
+        connect(h1.Died, function() requestRespawn("died") end)
+    end
+end)
+
+-- [WALK68:P3B] telemetry: รายชื่อรีโมตใน AntRemotes ทั้งหมด (ดู log หารีโมตคำสั่งที่ใช้ประโยชน์ได้)
+task.spawn(function()
+    local folder = ReplicatedStorage:FindFirstChild("AntRemotes")
+    if not folder then return end
+    local names = {}
+    for _, r in ipairs(folder:GetChildren()) do
+        names[#names + 1] = r.Name .. "(" .. r.ClassName .. ")"
+    end
+    print("[NEWTJ] AntRemotes: " .. table.concat(names, ", "))
 end)
 
 if CFG.AutoStart then setFullAuto(true) end
