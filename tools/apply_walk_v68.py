@@ -9,6 +9,7 @@ import sys
 MARK = "-- [WALK68:P1]"
 MARK3 = "-- [WALK68:P3]"
 MARK3B = "-- [WALK68:P3B]"
+MARK3C = "-- [WALK68:P3C]"
 
 CFG_KEYS = """    JoyHoldPriority = 3000,
     JoyUseHeartbeat = true,
@@ -433,6 +434,118 @@ def patch_p3b(src):
         raise ValueError("[FAIL] P3B sanity: required markers missing")
     return src
 
+P3C_THINK_GUARD_OLD = '''    if JOY.calibrating then
+        if os.clock() - (JOY.calibStart or 0) > CFG.JoyCalibTimeout then
+            JOY.gen += 1
+            JOY.calibrating = false
+            JOY.dir = Vector3.zero
+            JOY.channel, JOY.reason = "NONE", "calibration timeout"
+        else
+            return
+        end
+    end'''
+
+P3C_THINK_GUARD_NEW = '''    -- [WALK68:P3C] ระหว่าง calibrate ไม่หยุดคิดหาเป้า — งดเฉพาะการเดิน แต่สแกน/เลือกเป้าต่อ
+    local busyCalib = false
+    if JOY.calibrating then
+        if os.clock() - (JOY.calibStart or 0) > CFG.JoyCalibTimeout then
+            JOY.gen += 1
+            JOY.calibrating = false
+            JOY.dir = Vector3.zero
+            JOY.channel, JOY.reason = "NONE", "calibration timeout"
+        else
+            busyCalib = true
+        end
+    end'''
+
+def patch_p3c(src):
+    if MARK3C in src:
+        return src
+    steps = [
+        (
+            "    JoyCalibTimeout = 8,\n    JoyTurnRateDeg = 240,\n    ArriveDeadband = 3.5,\n    ArriveSlowDist = 8,\n    BehindHystIn = 6,",
+            "    JoyCalibTimeout = 8,\n    BehindHystIn = 6,",
+            "remove CFG deadband/turnrate",
+        ),
+        (
+            "    cfg.JoyCalibTimeout = clampNumber(cfg.JoyCalibTimeout, 2, 20, 8)\n    cfg.JoyTurnRateDeg = clampNumber(cfg.JoyTurnRateDeg, 60, 720, 240)\n    cfg.ArriveDeadband = clampNumber(cfg.ArriveDeadband, 1, 10, 3.5)\n    cfg.ArriveSlowDist = clampNumber(cfg.ArriveSlowDist, 2, 20, 8)\n    cfg.BehindHystIn = clampNumber(cfg.BehindHystIn, 0, 20, 6)",
+            "    cfg.JoyCalibTimeout = clampNumber(cfg.JoyCalibTimeout, 2, 20, 8)\n    cfg.BehindHystIn = clampNumber(cfg.BehindHystIn, 0, 20, 6)",
+            "remove clamps deadband/turnrate",
+        ),
+        (P3_DRIVE_TO_NEW, P3_DRIVE_TO_OLD, "revert driveTo (continuous walk)"),
+        (
+            "}\n\nlocal JOY_LAST_DIR, JOY_DIR_T = Vector3.zero, 0\n\nlocal rigChar, rigHum, rigRoot = nil, nil, nil",
+            "}\n\nlocal rigChar, rigHum, rigRoot = nil, nil, nil",
+            "remove turn-rate state",
+        ),
+        (
+            "function JOY_RELEASE()\n    JOY.dir = Vector3.zero\n    JOY_LAST_DIR = Vector3.zero\nend",
+            "function JOY_RELEASE()\n    JOY.dir = Vector3.zero\nend",
+            "revert JOY_RELEASE",
+        ),
+        (
+            "connect(player.CharacterAdded, function()\n    JOY.gen += 1\n    JOY_LAST_DIR = Vector3.zero\n    JOY.calibrating = false",
+            "connect(player.CharacterAdded, function()\n    JOY.gen += 1\n    JOY.calibrating = false",
+            "revert respawn reset",
+        ),
+        (
+            "    RebirthKeywords = { \"REBIRTH\" },\n    BuffKeywords = { \"buff\", \"orb\", \"crystal\", \"potion\", \"boost\", \"relic\", \"x2\" },",
+            "    RebirthKeywords = { \"REBIRTH\" },",
+            "remove BuffKeywords",
+        ),
+        (
+            "    cfg.RebirthKeywords = normalizeKeywords(cfg.RebirthKeywords)\n    cfg.BuffKeywords = normalizeKeywords(cfg.BuffKeywords)",
+            "    cfg.RebirthKeywords = normalizeKeywords(cfg.RebirthKeywords)",
+            "remove BuffKeywords clamp",
+        ),
+        (
+            "local WorldIndex = { enemies = {}, safeZones = {}, buffs = {} }",
+            "local WorldIndex = { enemies = {}, safeZones = {} }",
+            "remove WorldIndex buffs",
+        ),
+        (
+            "local function indexRemove(inst)\n    WorldIndex.enemies[inst] = nil\n    WorldIndex.safeZones[inst] = nil\n    WorldIndex.buffs[inst] = nil\nend",
+            "local function indexRemove(inst)\n    WorldIndex.enemies[inst] = nil\n    WorldIndex.safeZones[inst] = nil\nend",
+            "remove indexRemove buffs",
+        ),
+        (
+            "    -- [WALK68:P3B] \u0e40\u0e01\u0e47\u0e1a index \u0e1a\u0e31\u0e1f/orb \u0e40\u0e1e\u0e37\u0e48\u0e2d\u0e43\u0e0a\u0e49\u0e40\u0e14\u0e34\u0e19\u0e44\u0e1b\u0e40\u0e01\u0e47\u0e1a\u0e15\u0e2d\u0e19\u0e2b\u0e32\u0e40\u0e1b\u0e49\u0e32\u0e44\u0e21\u0e48\u0e44\u0e14\u0e49\n    if matchKeyword(string.lower(inst.Name), CFG.BuffKeywords or {}) then WorldIndex.buffs[inst] = true end\nend",
+            "end",
+            "remove indexCandidate buffs",
+        ),
+        (
+            "    local buffs = {}\n    for inst in pairs(WorldIndex.buffs) do\n        if not inst.Parent then WorldIndex.buffs[inst] = nil else\n            local pos = getPosition(inst)\n            if pos and (pos - origin).Magnitude <= 400 then table.insert(buffs, { pos = pos }) end\n        end\n    end\n    S.buffs = buffs\n    S.safeZones, S.targets = safe, targets",
+            "    S.safeZones, S.targets = safe, targets",
+            "remove scanTargets buffs",
+        ),
+        (
+            "    -- [WALK68:P3B] \u0e21\u0e35\u0e1a\u0e31\u0e1f/orb \u0e43\u0e01\u0e25\u0e49\u0e46 \u2192 \u0e40\u0e14\u0e34\u0e19\u0e44\u0e1b\u0e40\u0e01\u0e47\u0e1a\u0e01\u0e48\u0e2d\u0e19 (\u0e44\u0e21\u0e48\u0e2b\u0e19\u0e35 \u0e44\u0e21\u0e48\u0e2d\u0e22\u0e39\u0e48\u0e43\u0e19 safe zone)\n    local bestBuff, bestBD\n    for _, b in ipairs(S.buffs or {}) do\n        local d = (b.pos - hrp.Position).Magnitude\n        if d <= 250 and not isSafeZoneAt(b.pos, 12)\n            and (not S.fleeFrom or now >= S.fleeUntil or (b.pos - S.fleeFrom).Magnitude > 60) then\n            if not bestBD or d < bestBD then bestBuff, bestBD = b.pos, d end\n        end\n    end\n    if bestBuff then return bestBuff end\n",
+            "",
+            "remove pickRoamPoint buff preference",
+        ),
+        (
+            "    -- [WALK68:P3] \u0e2d\u0e22\u0e39\u0e48\u0e43\u0e19\u0e23\u0e30\u0e22\u0e30\u0e15\u0e35\u0e41\u0e25\u0e49\u0e27: \u0e2b\u0e22\u0e38\u0e14\u0e40\u0e14\u0e34\u0e19 \u0e44\u0e21\u0e48\u0e44\u0e25\u0e48\u0e08\u0e31\u0e14\u0e15\u0e33\u0e41\u0e2b\u0e19\u0e48\u0e07\u0e15\u0e48\u0e2d (\u0e01\u0e31\u0e19\u0e27\u0e19\u0e15\u0e31\u0e27\u0e23\u0e2d\u0e1a\u0e40\u0e1b\u0e49\u0e32)\n    if dist <= radius + (CFG.AttackRange or 6) then\n        if JOY.channel == \"MOVE\" then JOY.dir = Vector3.zero end\n        return false\n    end\n",
+            "",
+            "remove attack-range stop",
+        ),
+        (P3C_THINK_GUARD_OLD, P3C_THINK_GUARD_NEW, "think keeps targeting during calib"),
+        (
+            "    local moving = false\n    if zone then",
+            "    local moving = false\n    if busyCalib then\n        S.state = \"CALIB\"\n        if now >= S.retargetAt then\n            local cand, isBoss = pickTarget()\n            if cand ~= S.target then S.pathPoints = nil; S.pathGoal = nil; S.behindMode = false end\n            S.target, S.targetIsBoss = cand, isBoss\n            if cand then S.targetRadius = (getRadiusHeight(cand)) end\n            S.retargetAt = now + 0.25\n        end\n    elseif zone then",
+            "busyCalib targeting branch",
+        ),
+        (
+            "            S.retargetAt = now + 1.0",
+            "            S.retargetAt = now + 0.25",
+            "faster retarget",
+        ),
+    ]
+    for old, new, label in steps:
+        src = replace_exact(src, old, new, label)
+    if MARK3C not in src:
+        raise ValueError("[FAIL] P3C sanity: required markers missing")
+    return src
+
 def patch_p1(src):
     if MARK in src:
         return src
@@ -463,11 +576,11 @@ def patch_p1(src):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", required=True, choices=("p1", "p2", "p3", "p3b", "p4", "p5", "p6"))
+    ap.add_argument("--phase", required=True, choices=("p1", "p2", "p3", "p3b", "p3c", "p4", "p5", "p6"))
     ap.add_argument("--file", default="Main.lua")
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
-    patchers = {"p1": patch_p1, "p3": patch_p3, "p3b": patch_p3b}
+    patchers = {"p1": patch_p1, "p3": patch_p3, "p3b": patch_p3b, "p3c": patch_p3c}
     patch = patchers.get(args.phase)
     if patch is None:
         print(f"[TODO] phase {args.phase} is not implemented yet")

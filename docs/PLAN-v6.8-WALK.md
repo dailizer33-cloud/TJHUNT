@@ -24,6 +24,12 @@ CFG เพิ่มจาก P3: JoyTurnRateDeg=240 / ArriveDeadband=3.5 / Arriv
 - เพิ่ม BuffKeywords (buff/orb/crystal/potion/boost/relic/x2) + WorldIndex.buffs + โรมมิ่งจะเดินไปเก็บบัฟ/orb ที่ใกล้ที่สุด (≤250 สตัด, ไม่อยู่ใน safe zone, ไม่ตอนหนีบอส)
 - Telemetry: print รายชื่อรีโมตทั้งหมดใน `ReplicatedStorage.AntRemotes` ตอนโหลด ไว้หารีโมตคำสั่งที่ใช้ประโยชน์
 
+## P3C hotfix (เดินต่อเนื่อง + เลือกเป้าไว)
+- ตัด deadband + turn-rate limit + หยุดเดินตอนเข้าระยะตี ออกทั้งหมด — คืน driveTo เดิมให้เดินเต็มความเร็วต่อเนื่อง (คง hysteresis จุดยืนหลังเป้าไว้ลดการหมุนโดยไม่หยุดเดิน)
+- ระหว่าง calibrate: ไม่บล็อกการสแกน/เลือกเป้าอีกต่อไป (เดิมบล็อกทั้ง think นานสูงสุด 8 วิ) — งดเฉพาะการเดิน, state = "CALIB"
+- retarget เร็วขึ้น 1.0 → 0.25 วิ ทั้งตอนปกติและตอน calibrate
+- ตัดระบบ orb/บัฟออกทั้งหมดตามคำขอ (BuffKeywords, WorldIndex.buffs, การเดินไปเก็บบัฟ)
+
 ทุกเฟสต้องทิ้งรอย `-- [WALK68:Pn]` ในไฟล์ และเพิ่มแถวใน `docs/HANDOFF.md` อัตโนมัติ
 
 ## Gate ก่อนรันจริง

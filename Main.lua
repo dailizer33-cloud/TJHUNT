@@ -39,9 +39,6 @@ local CFG = {
     JoyUseHeartbeat = true,
     JoyUsePreSim = false,
     JoyCalibTimeout = 8,
-    JoyTurnRateDeg = 240,
-    ArriveDeadband = 3.5,
-    ArriveSlowDist = 8,
     BehindHystIn = 6,
     BehindHystOut = 14,
     SafeZoneExitMargin = 15,
@@ -88,7 +85,6 @@ local CFG = {
     EventKeywords = { "TREASURE_HUNT" },
     SafeKeywords = { "safe", "spawn", "shield", "lobby", "base", "shop", "npc", "villager", "merchant", "quest", "home" },
     RebirthKeywords = { "REBIRTH" },
-    BuffKeywords = { "buff", "orb", "crystal", "potion", "boost", "relic", "x2" },
 }
 
 local function clampNumber(value, minimum, maximum, fallback)
@@ -139,9 +135,6 @@ local function validateConfig(cfg)
     cfg.JoyUseHeartbeat = cfg.JoyUseHeartbeat == true
     cfg.JoyUsePreSim = cfg.JoyUsePreSim == true
     cfg.JoyCalibTimeout = clampNumber(cfg.JoyCalibTimeout, 2, 20, 8)
-    cfg.JoyTurnRateDeg = clampNumber(cfg.JoyTurnRateDeg, 60, 720, 240)
-    cfg.ArriveDeadband = clampNumber(cfg.ArriveDeadband, 1, 10, 3.5)
-    cfg.ArriveSlowDist = clampNumber(cfg.ArriveSlowDist, 2, 20, 8)
     cfg.BehindHystIn = clampNumber(cfg.BehindHystIn, 0, 20, 6)
     cfg.BehindHystOut = clampNumber(cfg.BehindHystOut, 4, 30, 14)
     cfg.SafeZoneExitMargin = clampNumber(cfg.SafeZoneExitMargin, 0, 60, 15)
@@ -172,7 +165,6 @@ local function validateConfig(cfg)
     cfg.EventKeywords = normalizeKeywords(cfg.EventKeywords)
     cfg.SafeKeywords = normalizeKeywords(cfg.SafeKeywords)
     cfg.RebirthKeywords = normalizeKeywords(cfg.RebirthKeywords)
-    cfg.BuffKeywords = normalizeKeywords(cfg.BuffKeywords)
     return cfg
 end
 
@@ -315,8 +307,6 @@ local JOY = {
     gen = 0, calibStart = 0,
 }
 
-local JOY_LAST_DIR, JOY_DIR_T = Vector3.zero, 0
-
 local rigChar, rigHum, rigRoot = nil, nil, nil
 local function joyRig()
     local char = player.Character
@@ -331,7 +321,6 @@ end
 
 function JOY_RELEASE()
     JOY.dir = Vector3.zero
-    JOY_LAST_DIR = Vector3.zero
 end
 
 local function applyJoyHold()
@@ -351,32 +340,16 @@ if CFG.JoyUsePreSim then
     if okPre and preSignal then connect(preSignal, applyJoyHold) end
 end
 
--- [WALK68:P3] driveTo: arrive deadband + analog slow + turn-rate limit (กันหมุนตัว/เดินส่าย)
 local function driveTo(hum, hrp, point)
     local flat = (point - hrp.Position) * Vector3.new(1, 0, 1)
-    local dist = flat.Magnitude
-    if dist <= (CFG.ArriveDeadband or 3.5) then
+    if flat.Magnitude <= 1 then
         if JOY.channel == "MOVE" then JOY.dir = Vector3.zero end
         return
     end
-    local now = os.clock()
-    local speed = math.clamp(dist / (CFG.ArriveSlowDist or 8), 0.25, 1)
-    local want = flat.Unit * speed
-    if JOY_LAST_DIR.Magnitude >= 0.01 then
-        local dt = math.clamp(now - JOY_DIR_T, 0.016, 0.5)
-        local maxRad = math.rad(CFG.JoyTurnRateDeg or 240) * dt
-        local dot = math.clamp(JOY_LAST_DIR.Unit:Dot(flat.Unit), -1, 1)
-        local ang = math.acos(dot)
-        if ang > maxRad then
-            local out = JOY_LAST_DIR.Unit:Lerp(flat.Unit, maxRad / ang)
-            if out.Magnitude < 0.01 then out = flat.Unit end
-            want = out.Unit * speed
-        end
-    end
-    JOY_LAST_DIR, JOY_DIR_T = want, now
     if JOY.channel == "MOVE" then
-        JOY.dir = want
+        JOY.dir = flat.Unit
     else
+        local now = os.clock()
         if S.lastMoveToPos and (S.lastMoveToPos - point).Magnitude < 6
             and now - (S.lastMoveTo or 0) < 0.5 then
             return
@@ -462,7 +435,6 @@ end
 
 connect(player.CharacterAdded, function()
     JOY.gen += 1
-    JOY_LAST_DIR = Vector3.zero
     JOY.calibrating = false
     JOY.dir = Vector3.zero
     JOY.channel = "NONE"
@@ -476,12 +448,11 @@ end)
 
 
 -- ===================== WORLD INDEX =====================
-local WorldIndex = { enemies = {}, safeZones = {}, buffs = {} }
+local WorldIndex = { enemies = {}, safeZones = {} }
 
 local function indexRemove(inst)
     WorldIndex.enemies[inst] = nil
     WorldIndex.safeZones[inst] = nil
-    WorldIndex.buffs[inst] = nil
 end
 
 local function indexCandidate(inst)
@@ -500,8 +471,6 @@ local function indexCandidate(inst)
     elseif inst:IsA("BasePart") then
         if matchKeyword(string.lower(inst.Name), CFG.SafeKeywords) then WorldIndex.safeZones[inst] = true end
     end
-    -- [WALK68:P3B] เก็บ index บัฟ/orb เพื่อใช้เดินไปเก็บตอนหาเป้าไม่ได้
-    if matchKeyword(string.lower(inst.Name), CFG.BuffKeywords or {}) then WorldIndex.buffs[inst] = true end
 end
 
 task.spawn(function()
@@ -551,14 +520,6 @@ local function scanTargets()
             end
         end
     end
-    local buffs = {}
-    for inst in pairs(WorldIndex.buffs) do
-        if not inst.Parent then WorldIndex.buffs[inst] = nil else
-            local pos = getPosition(inst)
-            if pos and (pos - origin).Magnitude <= 400 then table.insert(buffs, { pos = pos }) end
-        end
-    end
-    S.buffs = buffs
     S.safeZones, S.targets = safe, targets
 end
 
@@ -804,16 +765,6 @@ local function pickRoamPoint()
     local _, hum, hrp = getChar(); if not hrp then return nil end
     local feetY = hrp.Position.Y - hrp.Size.Y * 0.5 - (hum and hum.HipHeight or 2)
     local now = os.clock()
-    -- [WALK68:P3B] มีบัฟ/orb ใกล้ๆ → เดินไปเก็บก่อน (ไม่หนี ไม่อยู่ใน safe zone)
-    local bestBuff, bestBD
-    for _, b in ipairs(S.buffs or {}) do
-        local d = (b.pos - hrp.Position).Magnitude
-        if d <= 250 and not isSafeZoneAt(b.pos, 12)
-            and (not S.fleeFrom or now >= S.fleeUntil or (b.pos - S.fleeFrom).Magnitude > 60) then
-            if not bestBD or d < bestBD then bestBuff, bestBD = b.pos, d end
-        end
-    end
-    if bestBuff then return bestBuff end
     -- v6.5: หมุนทิศแบบ golden angle 28 ทิศ/รอบ + จำทิศล่าสุด (roamLastDir)
     -- กันสุ่มซ้ำทิศเดิมจนเดินวนไม่ยอมไป bug / ไปถึงจุด
     local GOLD = math.pi * (3 - math.sqrt(5)) -- ~2.399 rad : ทิศไม่ซ้ำกันเลยใน 28 ทิศ
@@ -920,11 +871,6 @@ local function engage(hrp)
         if not goal then
             S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; return false
         end
-    end
-    -- [WALK68:P3] อยู่ในระยะตีแล้ว: หยุดเดิน ไม่ไล่จัดตำแหน่งต่อ (กันวนตัวรอบเป้า)
-    if dist <= radius + (CFG.AttackRange or 6) then
-        if JOY.channel == "MOVE" then JOY.dir = Vector3.zero end
-        return false
     end
     if not walkTo(goal, inst) then
         S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; S.pathPoints = nil; return false
@@ -1058,6 +1004,8 @@ end
 local function think()
     local _, hum, hrp = getChar()
     if not hum or not hrp or hum.Health <= 0 then return end
+    -- [WALK68:P3C] ระหว่าง calibrate ไม่หยุดคิดหาเป้า — งดเฉพาะการเดิน แต่สแกน/เลือกเป้าต่อ
+    local busyCalib = false
     if JOY.calibrating then
         if os.clock() - (JOY.calibStart or 0) > CFG.JoyCalibTimeout then
             JOY.gen += 1
@@ -1065,7 +1013,7 @@ local function think()
             JOY.dir = Vector3.zero
             JOY.channel, JOY.reason = "NONE", "calibration timeout"
         else
-            return
+            busyCalib = true
         end
     end
     local now = os.clock()
@@ -1090,7 +1038,16 @@ local function think()
     end
     S.inSafeZone = zone ~= nil
     local moving = false
-    if zone then
+    if busyCalib then
+        S.state = "CALIB"
+        if now >= S.retargetAt then
+            local cand, isBoss = pickTarget()
+            if cand ~= S.target then S.pathPoints = nil; S.pathGoal = nil; S.behindMode = false end
+            S.target, S.targetIsBoss = cand, isBoss
+            if cand then S.targetRadius = (getRadiusHeight(cand)) end
+            S.retargetAt = now + 0.25
+        end
+    elseif zone then
         S.target = nil; S.state = "SAFE"
         escapeSafeZone(zone, hrp); moving = true
     else
@@ -1107,7 +1064,7 @@ local function think()
             if cand ~= S.target then S.pathPoints = nil; S.pathGoal = nil; S.behindMode = false end
             S.target, S.targetIsBoss = cand, isBoss
             if cand then S.targetRadius = (getRadiusHeight(cand)) end
-            S.retargetAt = now + 1.0
+            S.retargetAt = now + 0.25
         end
         if S.target then
             S.state = S.targetIsBoss and "BOSS" or "MOB"
