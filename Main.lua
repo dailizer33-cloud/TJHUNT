@@ -39,6 +39,15 @@ local CFG = {
     JoyUseHeartbeat = true,
     JoyUsePreSim = false,
     JoyCalibTimeout = 8,
+    JoyTurnRateDeg = 240,
+    ArriveDeadband = 3.5,
+    ArriveSlowDist = 8,
+    BehindHystIn = 6,
+    BehindHystOut = 14,
+    SafeZoneExitMargin = 15,
+    PathGoalDriftEngaged = 22,
+    DetourCooldown = 6,
+    RecalibBackoffBase = 30,
     SafeZoneRadius = 85,
     -- ===== FILTER =====
     SkyMaxHeight = 10,
@@ -129,6 +138,15 @@ local function validateConfig(cfg)
     cfg.JoyUseHeartbeat = cfg.JoyUseHeartbeat == true
     cfg.JoyUsePreSim = cfg.JoyUsePreSim == true
     cfg.JoyCalibTimeout = clampNumber(cfg.JoyCalibTimeout, 2, 20, 8)
+    cfg.JoyTurnRateDeg = clampNumber(cfg.JoyTurnRateDeg, 60, 720, 240)
+    cfg.ArriveDeadband = clampNumber(cfg.ArriveDeadband, 1, 10, 3.5)
+    cfg.ArriveSlowDist = clampNumber(cfg.ArriveSlowDist, 2, 20, 8)
+    cfg.BehindHystIn = clampNumber(cfg.BehindHystIn, 0, 20, 6)
+    cfg.BehindHystOut = clampNumber(cfg.BehindHystOut, 4, 30, 14)
+    cfg.SafeZoneExitMargin = clampNumber(cfg.SafeZoneExitMargin, 0, 60, 15)
+    cfg.PathGoalDriftEngaged = clampNumber(cfg.PathGoalDriftEngaged, 12, 60, 22)
+    cfg.DetourCooldown = clampNumber(cfg.DetourCooldown, 1, 30, 6)
+    cfg.RecalibBackoffBase = clampNumber(cfg.RecalibBackoffBase, 10, 120, 30)
     cfg.MobRange = clampNumber(cfg.MobRange, 5, 400, 180)
     cfg.BossEngageDist = clampNumber(cfg.BossEngageDist, 10, 400, 90)
     cfg.BossLeashDist = math.max(clampNumber(cfg.BossLeashDist, 20, 600, 140), cfg.BossEngageDist)
@@ -194,6 +212,7 @@ local S = {
     lastPower = nil, lastPowerTime = 0, powerStallLevel = 0, powerGraceUntil = 0,
     okReb = 0, failReb = 0, rejoinCount = 0,
     lastCalib = 0, roamLastDir = nil,
+    behindMode = false, lastDetour = 0, recalibFails = 0,
 }
 
 local conns = {}
@@ -294,6 +313,8 @@ local JOY = {
     gen = 0, calibStart = 0,
 }
 
+local JOY_LAST_DIR, JOY_DIR_T = Vector3.zero, 0
+
 local rigChar, rigHum, rigRoot = nil, nil, nil
 local function joyRig()
     local char = player.Character
@@ -308,6 +329,7 @@ end
 
 function JOY_RELEASE()
     JOY.dir = Vector3.zero
+    JOY_LAST_DIR = Vector3.zero
 end
 
 local function applyJoyHold()
@@ -327,16 +349,32 @@ if CFG.JoyUsePreSim then
     if okPre and preSignal then connect(preSignal, applyJoyHold) end
 end
 
+-- [WALK68:P3] driveTo: arrive deadband + analog slow + turn-rate limit (กันหมุนตัว/เดินส่าย)
 local function driveTo(hum, hrp, point)
     local flat = (point - hrp.Position) * Vector3.new(1, 0, 1)
-    if flat.Magnitude <= 1 then
+    local dist = flat.Magnitude
+    if dist <= (CFG.ArriveDeadband or 3.5) then
         if JOY.channel == "MOVE" then JOY.dir = Vector3.zero end
         return
     end
+    local now = os.clock()
+    local speed = math.clamp(dist / (CFG.ArriveSlowDist or 8), 0.25, 1)
+    local want = flat.Unit * speed
+    if JOY_LAST_DIR.Magnitude >= 0.01 then
+        local dt = math.clamp(now - JOY_DIR_T, 0.016, 0.5)
+        local maxRad = math.rad(CFG.JoyTurnRateDeg or 240) * dt
+        local dot = math.clamp(JOY_LAST_DIR.Unit:Dot(flat.Unit), -1, 1)
+        local ang = math.acos(dot)
+        if ang > maxRad then
+            local out = JOY_LAST_DIR.Unit:Lerp(flat.Unit, maxRad / ang)
+            if out.Magnitude < 0.01 then out = flat.Unit end
+            want = out.Unit * speed
+        end
+    end
+    JOY_LAST_DIR, JOY_DIR_T = want, now
     if JOY.channel == "MOVE" then
-        JOY.dir = flat.Unit
+        JOY.dir = want
     else
-        local now = os.clock()
         if S.lastMoveToPos and (S.lastMoveToPos - point).Magnitude < 6
             and now - (S.lastMoveTo or 0) < 0.5 then
             return
@@ -398,6 +436,12 @@ local function calibrateJoy()
             warn("[NEWTJ] Joy calibration: " .. tostring(result))
         elseif result and result ~= "CANCELLED" then
             JOY.channel = result
+            -- [WALK68:P3] backoff: BLOCKED ซ้ำๆ ให้ห่างการ calibrate ขึ้นเป็นเท่าตัว
+            if result == "BLOCKED" then
+                S.recalibFails = math.min((S.recalibFails or 0) + 1, 5)
+            else
+                S.recalibFails = 0
+            end
         end
         JOY.calibrating = false
         JOY.dir = Vector3.zero
@@ -407,6 +451,7 @@ end
 
 connect(player.CharacterAdded, function()
     JOY.gen += 1
+    JOY_LAST_DIR = Vector3.zero
     JOY.calibrating = false
     JOY.dir = Vector3.zero
     JOY.channel = "NONE"
@@ -609,6 +654,11 @@ local function pickTarget()
             local pos = (ih and ih.Health > 0) and getPosition(inst) or nil
             if pos then
                 local engaged = (inst == S.target)
+                -- [WALK68:P3] ไม่ไล่เป้าที่อยู่ใน/ใกล้ safe zone (กันหนีแล้วเดินกลับเข้าไปใหม่)
+                local inZone = false
+                for _, z in ipairs(S.safeZones) do
+                    if (z.pos - pos).Magnitude < CFG.SafeZoneRadius + (CFG.SafeZoneExitMargin or 15) then inZone = true; break end
+                end
                 local dist = (pos - hrp.Position).Magnitude
                 local heightDiff = math.abs(pos.Y - myY)
                 local allowed
@@ -622,7 +672,7 @@ local function pickTarget()
                         and canFightMob(inst, engaged)
                         and heightDiff <= flatH * 1.7
                 end
-                if allowed and not targetBugReason(inst) then
+                if allowed and not inZone and not targetBugReason(inst) then
                     local score = -dist + (t.boss and 250 or 0) + (engaged and 80 or 0) - (heightDiff * 2.8)
                     if heightDiff > flatH then score = score - 50 end
                     if score > bestScore then best, bestScore, bestBoss = inst, score, t.boss end
@@ -675,7 +725,7 @@ local function walkTo(goal, ignore)
     local now = os.clock()
     local maxAge = S.target and CFG.PathRefresh or CFG.PathRefresh * 4
     local needNew = S.pathBlocked or (not S.pathPoints) or (now - S.pathTime > maxAge)
-        or (not S.pathGoal) or (S.pathGoal - goal).Magnitude > 12
+        or (not S.pathGoal) or (S.pathGoal - goal).Magnitude > (S.target and (CFG.PathGoalDriftEngaged or 22) or 12)
     if needNew then
         local w = computePath(hrp.Position, goal)
         if w then
@@ -769,11 +819,22 @@ local function doRoam(now, hrp)
         S.roamPoint = pickRoamPoint(); S.roamExpire = now + CFG.RoamPointLife; S.pathPoints = nil
     end
     if not S.roamPoint then return false end
-    if not walkTo(S.roamPoint) then S.roamPoint = nil; return false end
+    if not walkTo(S.roamPoint) then
+        -- [WALK68:P3] path ล้มเหลว: เดิน direct ต่อจนหมดอายุจุด กันเปลี่ยนทิศรัวๆ
+        local hum = joyRig()
+        if hum and (S.roamPoint - hrp.Position).Magnitude > CFG.RoamArriveDist * 2 then
+            driveTo(hum, hrp, S.roamPoint)
+            return true
+        end
+        S.roamPoint = nil
+        return false
+    end
     return true
 end
 
 -- ============================== COMBAT ==============================
+local behindSide = weak()
+
 local function behindPoint(inst, radius)
     local root = inst:FindFirstChild("HumanoidRootPart") or inst:FindFirstChildWhichIsA("BasePart")
     if not root then return nil end
@@ -782,7 +843,12 @@ local function behindPoint(inst, radius)
     look = look.Unit
     local dist = radius + CFG.BehindOffset
     local right = Vector3.new(-look.Z, 0, look.X)
-    local sway = math.sin(os.clock() * 0.6) * radius * 0.3
+    local side = behindSide[inst]
+    if side == nil then
+        side = (math.random() < 0.5) and -1 or 1
+        behindSide[inst] = side
+    end
+    local sway = side * math.sin(os.clock() * 0.3) * radius * 0.3
     local p = root.Position - look * dist + right * sway
     local hit = groundHit(p, { inst })
     if hit then return hit.Position + Vector3.new(0, 0.5, 0) end
@@ -804,16 +870,24 @@ local function engage(hrp)
     local radius = S.targetRadius
     local dist = (tPos - hrp.Position).Magnitude
     local goal
-    if dist > radius + 14 then
+    -- [WALK68:P3] hysteresis เข้า/ออกโหมดยืนหลังเป้า (เดิมสลับโหมดทุก tick จนเดินวนไปมา)
+    if dist > (S.behindMode and radius + (CFG.BehindHystOut or 14) or radius + (CFG.BehindHystIn or 6)) then
+        S.behindMode = false
         -- v6.6: ไกลจากเป้า = เดินเข้าหาตัวมอนแบบยาวๆ ต่อเนื่อง (ไม่หักเป้าที่ behindPoint
         -- ทุก tick ซึ่งทำให้ขยับเข้าหาทีละนิดแล้วเดินไม่ถึง)
         goal = tPos
     else
         -- ใกล้แล้วค่อยเข้าตำแหน่งด้านหลังเพื่อตี
+        S.behindMode = true
         goal = behindPoint(inst, radius)
         if not goal then
             S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; return false
         end
+    end
+    -- [WALK68:P3] อยู่ในระยะตีแล้ว: หยุดเดิน ไม่ไล่จัดตำแหน่งต่อ (กันวนตัวรอบเป้า)
+    if dist <= radius + (CFG.AttackRange or 6) then
+        if JOY.channel == "MOVE" then JOY.dir = Vector3.zero end
+        return false
     end
     if not walkTo(goal, inst) then
         S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; S.pathPoints = nil; return false
@@ -836,8 +910,16 @@ local function requestGameReset(now)
 end
 
 local function detour(hrp, now)
+    -- [WALK68:P3] cooldown + เลือกด้านข้าง (ตั้งฉากทิศเดิม) แทนสุ่ม 360 องศา
+    if now - (S.lastDetour or 0) < (CFG.DetourCooldown or 6) then return end
+    S.lastDetour = now
     for _ = 1, 8 do
-        local a = math.random() * math.pi * 2
+        local a
+        if S.roamLastDir then
+            a = S.roamLastDir + (math.random() < 0.5 and 1 or -1) * math.pi * 0.5 + (math.random() - 0.5) * 0.6
+        else
+            a = math.random() * math.pi * 2
+        end
         local c = hrp.Position + Vector3.new(math.cos(a) * 30, 0, math.sin(a) * 30)
         local hit = groundHit(c)
         if hit and hit.Normal.Y > 0.75 then
@@ -891,7 +973,11 @@ local function checkPowerStall(now, hum, hrp)
 end
 
 local function checkStuck(now, hum, hrp, moving)
-    if not moving or hum.WalkSpeed < 1 then
+    -- [WALK68:P3] กำลังยืนตีในระยะชิด = ไม่นับว่าติด (กัน detour วนไปๆ มาๆ ตอนต่อสู้)
+    local tPos = S.target and getPosition(S.target) or nil
+    local fighting = tPos ~= nil
+        and (tPos - hrp.Position).Magnitude <= (S.targetRadius or 3) + (CFG.AttackRange or 6) + 4
+    if fighting or not moving or hum.WalkSpeed < 1 then
         S.stuckRefPos = nil; S.stuckLevel = 0; S.stuckSince = nil
     else
         if not S.stuckRefPos then
@@ -923,7 +1009,7 @@ local function checkStuck(now, hum, hrp, moving)
             end
             
             -- v6.4 Watchdog: Recalibrate joystick if stuck while moving and last calib was >20s ago
-            if S.stuckLevel == 2 and (os.clock() - (S.lastCalib or 0)) > 20 then
+            if S.stuckLevel == 2 and (os.clock() - (S.lastCalib or 0)) > math.max(45, CFG.RecalibBackoffBase or 30) then
                 task.spawn(calibrateJoy)
             end
         end
@@ -948,8 +1034,13 @@ local function think()
     local now = os.clock()
     -- v6.5: ถ้า JOY.channel ยังค้าง "NONE" เกิน 6 วิ ให้ calibrate ใหม่ทันที
     -- (เดิม channel NONE จะโยนงานให้ MoveTo หรือ Move(zero) ทั้งคู่ไม่เข้าจอยสวิทช์ แล้วค้างเงียบ)
-    if (JOY.channel == "NONE" and now - (S.lastCalib or 0) > 6)
-        or (JOY.channel == "BLOCKED" and now - (S.lastCalib or 0) > 15) then
+    -- [WALK68:P3] recalib backoff: กัน calibrate รัวๆ จนตัวละครสะดุ้งเดินทแยงเป็นจังหวะ
+    local recalibWait = 6
+    if JOY.channel == "BLOCKED" then
+        recalibWait = math.min((CFG.RecalibBackoffBase or 30) * (2 ^ (S.recalibFails or 0)), 480)
+    end
+    if (JOY.channel == "NONE" or JOY.channel == "BLOCKED")
+        and now - (S.lastCalib or 0) > recalibWait then
         task.spawn(calibrateJoy)
         return
     end
@@ -957,7 +1048,8 @@ local function think()
     local zone, zd
     for _, z in ipairs(S.safeZones) do
         local d = (z.pos - hrp.Position).Magnitude
-        if d < CFG.SafeZoneRadius and (not zd or d < zd) then zone, zd = z, d end
+        local zmargin = S.inSafeZone and (CFG.SafeZoneExitMargin or 15) or 0
+        if d < CFG.SafeZoneRadius + zmargin and (not zd or d < zd) then zone, zd = z, d end
     end
     S.inSafeZone = zone ~= nil
     local moving = false
@@ -975,7 +1067,7 @@ local function think()
         if S.target and not targetAlive(S.target) then S.target = nil; S.pathPoints = nil end
         if now >= S.retargetAt then
             local cand, isBoss = pickTarget()
-            if cand ~= S.target then S.pathPoints = nil; S.pathGoal = nil end
+            if cand ~= S.target then S.pathPoints = nil; S.pathGoal = nil; S.behindMode = false end
             S.target, S.targetIsBoss = cand, isBoss
             if cand then S.targetRadius = (getRadiusHeight(cand)) end
             S.retargetAt = now + 1.0

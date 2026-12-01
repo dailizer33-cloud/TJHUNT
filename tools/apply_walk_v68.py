@@ -7,6 +7,7 @@ import re
 import sys
 
 MARK = "-- [WALK68:P1]"
+MARK3 = "-- [WALK68:P3]"
 
 CFG_KEYS = """    JoyHoldPriority = 3000,
     JoyUseHeartbeat = true,
@@ -145,6 +146,80 @@ connect(player.CharacterAdded, function()
 end)
 '''
 
+P3_CFG_KEYS = """    JoyTurnRateDeg = 240,
+    ArriveDeadband = 3.5,
+    ArriveSlowDist = 8,
+    BehindHystIn = 6,
+    BehindHystOut = 14,
+    SafeZoneExitMargin = 15,
+    PathGoalDriftEngaged = 22,
+    DetourCooldown = 6,
+    RecalibBackoffBase = 30,"""
+
+P3_CFG_CLAMP = """    cfg.JoyTurnRateDeg = clampNumber(cfg.JoyTurnRateDeg, 60, 720, 240)
+    cfg.ArriveDeadband = clampNumber(cfg.ArriveDeadband, 1, 10, 3.5)
+    cfg.ArriveSlowDist = clampNumber(cfg.ArriveSlowDist, 2, 20, 8)
+    cfg.BehindHystIn = clampNumber(cfg.BehindHystIn, 0, 20, 6)
+    cfg.BehindHystOut = clampNumber(cfg.BehindHystOut, 4, 30, 14)
+    cfg.SafeZoneExitMargin = clampNumber(cfg.SafeZoneExitMargin, 0, 60, 15)
+    cfg.PathGoalDriftEngaged = clampNumber(cfg.PathGoalDriftEngaged, 12, 60, 22)
+    cfg.DetourCooldown = clampNumber(cfg.DetourCooldown, 1, 30, 6)
+    cfg.RecalibBackoffBase = clampNumber(cfg.RecalibBackoffBase, 10, 120, 30)"""
+
+P3_DRIVE_TO_OLD = r'''local function driveTo(hum, hrp, point)
+    local flat = (point - hrp.Position) * Vector3.new(1, 0, 1)
+    if flat.Magnitude <= 1 then
+        if JOY.channel == "MOVE" then JOY.dir = Vector3.zero end
+        return
+    end
+    if JOY.channel == "MOVE" then
+        JOY.dir = flat.Unit
+    else
+        local now = os.clock()
+        if S.lastMoveToPos and (S.lastMoveToPos - point).Magnitude < 6
+            and now - (S.lastMoveTo or 0) < 0.5 then
+            return
+        end
+        S.lastMoveTo, S.lastMoveToPos = now, point
+        hum:MoveTo(point)
+    end
+end'''
+
+P3_DRIVE_TO_NEW = r'''-- [WALK68:P3] driveTo: arrive deadband + analog slow + turn-rate limit (กันหมุนตัว/เดินส่าย)
+local function driveTo(hum, hrp, point)
+    local flat = (point - hrp.Position) * Vector3.new(1, 0, 1)
+    local dist = flat.Magnitude
+    if dist <= (CFG.ArriveDeadband or 3.5) then
+        if JOY.channel == "MOVE" then JOY.dir = Vector3.zero end
+        return
+    end
+    local now = os.clock()
+    local speed = math.clamp(dist / (CFG.ArriveSlowDist or 8), 0.25, 1)
+    local want = flat.Unit * speed
+    if JOY_LAST_DIR.Magnitude >= 0.01 then
+        local dt = math.clamp(now - JOY_DIR_T, 0.016, 0.5)
+        local maxRad = math.rad(CFG.JoyTurnRateDeg or 240) * dt
+        local dot = math.clamp(JOY_LAST_DIR.Unit:Dot(flat.Unit), -1, 1)
+        local ang = math.acos(dot)
+        if ang > maxRad then
+            local out = JOY_LAST_DIR.Unit:Lerp(flat.Unit, maxRad / ang)
+            if out.Magnitude < 0.01 then out = flat.Unit end
+            want = out.Unit * speed
+        end
+    end
+    JOY_LAST_DIR, JOY_DIR_T = want, now
+    if JOY.channel == "MOVE" then
+        JOY.dir = want
+    else
+        if S.lastMoveToPos and (S.lastMoveToPos - point).Magnitude < 6
+            and now - (S.lastMoveTo or 0) < 0.5 then
+            return
+        end
+        S.lastMoveTo, S.lastMoveToPos = now, point
+        hum:MoveTo(point)
+    end
+end'''
+
 THINK_GUARD = '''    if JOY.calibrating then
         if os.clock() - (JOY.calibStart or 0) > CFG.JoyCalibTimeout then
             JOY.gen += 1
@@ -161,6 +236,120 @@ def replace_exact(src, old, new, label):
     if count != 1:
         raise ValueError(f"[FAIL] {label}: expected 1 anchor, found {count}")
     return src.replace(old, new, 1)
+
+def patch_p3(src):
+    if MARK3 in src:
+        return src
+    steps = [
+        ("    JoyCalibTimeout = 8,", "    JoyCalibTimeout = 8,\n" + P3_CFG_KEYS, "CFG keys"),
+        (
+            "    cfg.JoyCalibTimeout = clampNumber(cfg.JoyCalibTimeout, 2, 20, 8)",
+            "    cfg.JoyCalibTimeout = clampNumber(cfg.JoyCalibTimeout, 2, 20, 8)\n" + P3_CFG_CLAMP,
+            "CFG clamp",
+        ),
+        (
+            "local JOY = {\n    dir = Vector3.zero, channel = \"NONE\", calibrating = false, reason = nil,\n    gen = 0, calibStart = 0,\n}",
+            "local JOY = {\n    dir = Vector3.zero, channel = \"NONE\", calibrating = false, reason = nil,\n    gen = 0, calibStart = 0,\n}\n\nlocal JOY_LAST_DIR, JOY_DIR_T = Vector3.zero, 0",
+            "turn-rate state",
+        ),
+        (
+            "function JOY_RELEASE()\n    JOY.dir = Vector3.zero\nend",
+            "function JOY_RELEASE()\n    JOY.dir = Vector3.zero\n    JOY_LAST_DIR = Vector3.zero\nend",
+            "release reset",
+        ),
+        (
+            "connect(player.CharacterAdded, function()\n    JOY.gen += 1",
+            "connect(player.CharacterAdded, function()\n    JOY.gen += 1\n    JOY_LAST_DIR = Vector3.zero",
+            "respawn reset",
+        ),
+        (P3_DRIVE_TO_OLD, P3_DRIVE_TO_NEW, "driveTo rewrite"),
+        ("    lastCalib = 0, roamLastDir = nil,", "    lastCalib = 0, roamLastDir = nil,\n    behindMode = false, lastDetour = 0, recalibFails = 0,", "S fields"),
+        (
+            "local function behindPoint(inst, radius)",
+            "local behindSide = weak()\n\nlocal function behindPoint(inst, radius)",
+            "behindSide table",
+        ),
+        (
+            "    local sway = math.sin(os.clock() * 0.6) * radius * 0.3",
+            "    local side = behindSide[inst]\n    if side == nil then\n        side = (math.random() < 0.5) and -1 or 1\n        behindSide[inst] = side\n    end\n    local sway = side * math.sin(os.clock() * 0.3) * radius * 0.3",
+            "stable behind sway",
+        ),
+        (
+            "    if dist > radius + 14 then",
+            "    -- [WALK68:P3] hysteresis เข้า/ออกโหมดยืนหลังเป้า (เดิมสลับโหมดทุก tick จนเดินวนไปมา)\n    if dist > (S.behindMode and radius + (CFG.BehindHystOut or 14) or radius + (CFG.BehindHystIn or 6)) then\n        S.behindMode = false",
+            "engage hysteresis in",
+        ),
+        (
+            "        goal = behindPoint(inst, radius)\n        if not goal then",
+            "        S.behindMode = true\n        goal = behindPoint(inst, radius)\n        if not goal then",
+            "engage hysteresis latch",
+        ),
+        (
+            "    if not walkTo(goal, inst) then",
+            "    -- [WALK68:P3] อยู่ในระยะตีแล้ว: หยุดเดิน ไม่ไล่จัดตำแหน่งต่อ (กันวนตัวรอบเป้า)\n    if dist <= radius + (CFG.AttackRange or 6) then\n        if JOY.channel == \"MOVE\" then JOY.dir = Vector3.zero end\n        return false\n    end\n    if not walkTo(goal, inst) then",
+            "engage attack-range stop",
+        ),
+        (
+            "            if cand ~= S.target then S.pathPoints = nil; S.pathGoal = nil end",
+            "            if cand ~= S.target then S.pathPoints = nil; S.pathGoal = nil; S.behindMode = false end",
+            "retarget behind reset",
+        ),
+        (
+            "            if pos then\n                local engaged = (inst == S.target)",
+            "            if pos then\n                local engaged = (inst == S.target)\n                -- [WALK68:P3] ไม่ไล่เป้าที่อยู่ใน/ใกล้ safe zone (กันหนีแล้วเดินกลับเข้าไปใหม่)\n                local inZone = false\n                for _, z in ipairs(S.safeZones) do\n                    if (z.pos - pos).Magnitude < CFG.SafeZoneRadius + (CFG.SafeZoneExitMargin or 15) then inZone = true; break end\n                end",
+            "pickTarget zone filter",
+        ),
+        (
+            "                if allowed and not targetBugReason(inst) then",
+            "                if allowed and not inZone and not targetBugReason(inst) then",
+            "pickTarget allowed check",
+        ),
+        (
+            "        if d < CFG.SafeZoneRadius and (not zd or d < zd) then zone, zd = z, d end",
+            "        local zmargin = S.inSafeZone and (CFG.SafeZoneExitMargin or 15) or 0\n        if d < CFG.SafeZoneRadius + zmargin and (not zd or d < zd) then zone, zd = z, d end",
+            "safe-zone hysteresis",
+        ),
+        (
+            "        or (not S.pathGoal) or (S.pathGoal - goal).Magnitude > 12",
+            "        or (not S.pathGoal) or (S.pathGoal - goal).Magnitude > (S.target and (CFG.PathGoalDriftEngaged or 22) or 12)",
+            "path goal drift",
+        ),
+        (
+            "    if not S.roamPoint then return false end\n    if not walkTo(S.roamPoint) then S.roamPoint = nil; return false end\n    return true",
+            "    if not S.roamPoint then return false end\n    if not walkTo(S.roamPoint) then\n        -- [WALK68:P3] path ล้มเหลว: เดิน direct ต่อจนหมดอายุจุด กันเปลี่ยนทิศรัวๆ\n        local hum = joyRig()\n        if hum and (S.roamPoint - hrp.Position).Magnitude > CFG.RoamArriveDist * 2 then\n            driveTo(hum, hrp, S.roamPoint)\n            return true\n        end\n        S.roamPoint = nil\n        return false\n    end\n    return true",
+            "doRoam anti-flip",
+        ),
+        (
+            "local function checkStuck(now, hum, hrp, moving)\n    if not moving or hum.WalkSpeed < 1 then",
+            "local function checkStuck(now, hum, hrp, moving)\n    -- [WALK68:P3] กำลังยืนตีในระยะชิด = ไม่นับว่าติด (กัน detour วนไปๆ มาๆ ตอนต่อสู้)\n    local tPos = S.target and getPosition(S.target) or nil\n    local fighting = tPos ~= nil\n        and (tPos - hrp.Position).Magnitude <= (S.targetRadius or 3) + (CFG.AttackRange or 6) + 4\n    if fighting or not moving or hum.WalkSpeed < 1 then",
+            "checkStuck fighting exemption",
+        ),
+        (
+            "local function detour(hrp, now)\n    for _ = 1, 8 do\n        local a = math.random() * math.pi * 2",
+            "local function detour(hrp, now)\n    -- [WALK68:P3] cooldown + เลือกด้านข้าง (ตั้งฉากทิศเดิม) แทนสุ่ม 360 องศา\n    if now - (S.lastDetour or 0) < (CFG.DetourCooldown or 6) then return end\n    S.lastDetour = now\n    for _ = 1, 8 do\n        local a\n        if S.roamLastDir then\n            a = S.roamLastDir + (math.random() < 0.5 and 1 or -1) * math.pi * 0.5 + (math.random() - 0.5) * 0.6\n        else\n            a = math.random() * math.pi * 2\n        end",
+            "detour cooldown + side bias",
+        ),
+        (
+            "        elseif result and result ~= \"CANCELLED\" then\n            JOY.channel = result\n        end",
+            "        elseif result and result ~= \"CANCELLED\" then\n            JOY.channel = result\n            -- [WALK68:P3] backoff: BLOCKED ซ้ำๆ ให้ห่างการ calibrate ขึ้นเป็นเท่าตัว\n            if result == \"BLOCKED\" then\n                S.recalibFails = math.min((S.recalibFails or 0) + 1, 5)\n            else\n                S.recalibFails = 0\n            end\n        end",
+            "calibrate backoff bookkeeping",
+        ),
+        (
+            "    if (JOY.channel == \"NONE\" and now - (S.lastCalib or 0) > 6)\n        or (JOY.channel == \"BLOCKED\" and now - (S.lastCalib or 0) > 15) then\n        task.spawn(calibrateJoy)\n        return\n    end",
+            "    -- [WALK68:P3] recalib backoff: กัน calibrate รัวๆ จนตัวละครสะดุ้งเดินทแยงเป็นจังหวะ\n    local recalibWait = 6\n    if JOY.channel == \"BLOCKED\" then\n        recalibWait = math.min((CFG.RecalibBackoffBase or 30) * (2 ^ (S.recalibFails or 0)), 480)\n    end\n    if (JOY.channel == \"NONE\" or JOY.channel == \"BLOCKED\")\n        and now - (S.lastCalib or 0) > recalibWait then\n        task.spawn(calibrateJoy)\n        return\n    end",
+            "think recalib backoff",
+        ),
+        (
+            "            if S.stuckLevel == 2 and (os.clock() - (S.lastCalib or 0)) > 20 then\n                task.spawn(calibrateJoy)\n            end",
+            "            if S.stuckLevel == 2 and (os.clock() - (S.lastCalib or 0)) > math.max(45, CFG.RecalibBackoffBase or 30) then\n                task.spawn(calibrateJoy)\n            end",
+            "watchdog recalib delay",
+        ),
+    ]
+    for old, new, label in steps:
+        src = replace_exact(src, old, new, label)
+    if MARK3 not in src or "local JOY_LAST_DIR, JOY_DIR_T" not in src:
+        raise ValueError("[FAIL] P3 sanity: required markers missing")
+    return src
 
 def patch_p1(src):
     if MARK in src:
@@ -196,7 +385,9 @@ def main():
     ap.add_argument("--file", default="Main.lua")
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
-    if args.phase != "p1":
+    patchers = {"p1": patch_p1, "p3": patch_p3}
+    patch = patchers.get(args.phase)
+    if patch is None:
         print(f"[TODO] phase {args.phase} is not implemented yet")
         return 0
     path = pathlib.Path(args.file)
@@ -205,14 +396,14 @@ def main():
         return 2
     original = path.read_text(encoding="utf-8")
     try:
-        updated = patch_p1(original)
+        updated = patch(original)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     if updated == original:
-        print("[SKIP] P1 already applied; no changes")
+        print(f"[SKIP] {args.phase.upper()} already applied; no changes")
         return 0
-    print(f"[OK] P1: {len(original)} -> {len(updated)} chars, 5 anchors patched")
+    print(f"[OK] {args.phase.upper()}: {len(original)} -> {len(updated)} chars")
     if args.check:
         print("[CHECK] dry run, nothing written")
         return 0
@@ -226,7 +417,7 @@ def main():
         handoff.write_text("# HANDOFF - TJHUNT WALK CORE v6.8\n\n| UTC | phase | file | note |\n|---|---|---|---|\n", encoding="utf-8")
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
     with handoff.open("a", encoding="utf-8") as stream:
-        stream.write(f"| {stamp} | P1 | {path.name} | applied by patcher |\n")
+        stream.write(f"| {stamp} | {args.phase.upper()} | {path.name} | applied by patcher |\n")
     print(f"[WRITE] {path} (backup: {backup.name})")
     return 0
 
