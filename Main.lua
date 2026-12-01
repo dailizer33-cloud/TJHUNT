@@ -35,6 +35,10 @@ local CFG = {
     RoamMaxClimb = 11,
     PathRefresh = 1.0, LookAhead = 10, EdgeCheckDist = 12,
     DirectWalkDist = 45,
+    JoyHoldPriority = 3000,
+    JoyUseHeartbeat = true,
+    JoyUsePreSim = false,
+    JoyCalibTimeout = 8,
     SafeZoneRadius = 85,
     -- ===== FILTER =====
     SkyMaxHeight = 10,
@@ -121,6 +125,10 @@ local function validateConfig(cfg)
     cfg.AbilityInterval = clampNumber(cfg.AbilityInterval, 0.5, 60, 2)
     cfg.ChainInterval = clampNumber(cfg.ChainInterval, 0.5, 60, 2)
     cfg.DirectWalkDist = clampNumber(cfg.DirectWalkDist, 10, 120, 45)
+    cfg.JoyHoldPriority = math.floor(clampNumber(cfg.JoyHoldPriority, 2000, 3500, 3000))
+    cfg.JoyUseHeartbeat = cfg.JoyUseHeartbeat == true
+    cfg.JoyUsePreSim = cfg.JoyUsePreSim == true
+    cfg.JoyCalibTimeout = clampNumber(cfg.JoyCalibTimeout, 2, 20, 8)
     cfg.MobRange = clampNumber(cfg.MobRange, 5, 400, 180)
     cfg.BossEngageDist = clampNumber(cfg.BossEngageDist, 10, 400, 90)
     cfg.BossLeashDist = math.max(clampNumber(cfg.BossLeashDist, 20, 600, 140), cfg.BossEngageDist)
@@ -279,16 +287,45 @@ local function targetAlive(inst)
     return hum ~= nil and hum.Health > 0
 end
 
--- ===================== HUMAN JOYSTICK LAYER (v6.3 + v6.4 watchdog) =====================
-local JOY = { dir = Vector3.zero, channel = "NONE", calibrating = false, reason = nil }
+-- ===================== HUMAN JOYSTICK LAYER (WALK CORE v6.8) =====================
+-- [WALK68:P1] Cached rig + hold writer + asynchronous generation-fenced calibration.
+local JOY = {
+    dir = Vector3.zero, channel = "NONE", calibrating = false, reason = nil,
+    gen = 0, calibStart = 0,
+}
 
-function JOY_RELEASE() JOY.dir = Vector3.zero end
+local rigChar, rigHum, rigRoot = nil, nil, nil
+local function joyRig()
+    local char = player.Character
+    if char ~= rigChar or not rigHum or rigHum.Parent ~= char
+        or not rigRoot or rigRoot.Parent ~= char then
+        rigChar = char
+        rigHum = char and char:FindFirstChildOfClass("Humanoid") or nil
+        rigRoot = char and char:FindFirstChild("HumanoidRootPart") or nil
+    end
+    return rigHum, rigRoot
+end
 
-RunService:BindToRenderStep("NEWTJ_Joy", 3000, function()
-    local _, hum = getChar()
-    if not hum then return end
-    if JOY.channel == "MOVE" then hum:Move(JOY.dir, false) end
-end)
+function JOY_RELEASE()
+    JOY.dir = Vector3.zero
+end
+
+local function applyJoyHold()
+    if not S.running or not S.fullAuto or JOY.channel ~= "MOVE" then return end
+    local hum = joyRig()
+    if hum and hum.Health > 0 and not hum.PlatformStand and not hum.Sit then
+        pcall(function() hum:Move(JOY.dir, false) end)
+    end
+end
+
+RunService:BindToRenderStep("NEWTJ_Joy", CFG.JoyHoldPriority, applyJoyHold)
+if CFG.JoyUseHeartbeat then
+    connect(RunService.Heartbeat, applyJoyHold)
+end
+if CFG.JoyUsePreSim then
+    local okPre, preSignal = pcall(function() return RunService.PreSimulation end)
+    if okPre and preSignal then connect(preSignal, applyJoyHold) end
+end
 
 local function driveTo(hum, hrp, point)
     local flat = (point - hrp.Position) * Vector3.new(1, 0, 1)
@@ -299,10 +336,9 @@ local function driveTo(hum, hrp, point)
     if JOY.channel == "MOVE" then
         JOY.dir = flat.Unit
     else
-        -- v6.6: throttle MoveTo - จุดเป้าขยับน้อยกว่า 6 สตัด และยังไม่ถึง 0.5 วิ ให้คงทิศเดิม
-        -- ไม่งั้น MoveTo ถูกเรียกใหม่ทุก tick ทำให้ตัวละครขยับเข้าหาทีละนิดแบบสะดุดๆ
         local now = os.clock()
-        if S.lastMoveToPos and (S.lastMoveToPos - point).Magnitude < 6 and now - (S.lastMoveTo or 0) < 0.5 then
+        if S.lastMoveToPos and (S.lastMoveToPos - point).Magnitude < 6
+            and now - (S.lastMoveTo or 0) < 0.5 then
             return
         end
         S.lastMoveTo, S.lastMoveToPos = now, point
@@ -310,42 +346,73 @@ local function driveTo(hum, hrp, point)
     end
 end
 
-local function calibrateJoy()
-    local _, hum, hrp = getChar()
-    if not hum or not hrp then JOY.channel = "NONE"; return JOY.channel end
-    S.lastCalib = os.clock(); JOY.reason = nil
-    if hum.PlatformStand or hum.Sit then pcall(function() hum.PlatformStand = false; hum.Sit = false end) end
-    if hrp.Anchored then JOY.channel, JOY.reason = "BLOCKED", "root anchored"; return JOY.channel end
+local function calibrateJoyRaw(token)
+    local hum, hrp = joyRig()
+    if not hum or not hrp then return "NONE" end
+    JOY.reason = nil
+    if hum.PlatformStand or hum.Sit then
+        pcall(function() hum.PlatformStand = false; hum.Sit = false end)
+    end
+    if hrp.Anchored then JOY.reason = "root anchored"; return "BLOCKED" end
     local okOwn, owner = pcall(function() return hrp:GetNetworkOwner() end)
     if okOwn and owner ~= player then JOY.reason = "server-owned" end
-    JOY.calibrating = true
-    JOY_RELEASE()
 
-    -- v6.7: ทดสอบท่า HOLD (Human Joystick) ก่อนเสมอ = เหมือนกดที่หน้าจอแล้วลากค้างไว้
-    -- (Humanoid:Move ทุกเฟรมผ่าน RenderStep คือ input path เดียวกับจอยสัมผัสของเกม)
+    JOY_RELEASE()
     local p0 = hrp.Position
     JOY.channel = "MOVE"
     JOY.dir = Vector3.new(18, 0, 18).Unit
     task.wait(1.2)
+    if JOY.gen ~= token or not S.running then return "CANCELLED" end
     JOY_RELEASE()
-    if (hrp.Position - p0).Magnitude > 5 then
-        JOY.calibrating = false
-        return JOY.channel -- จอยค้างเดินได้ = ใช้ท่านี้ตลอด ไม่ไปยุ่งกับ MoveTo
-    end
+    if not hrp.Parent then return "NONE" end
+    if (hrp.Position - p0).Magnitude > 5 then return "MOVE" end
 
-    -- ลากจอยไม่ขยับ ค่อย fallback เป็น MoveTo (เดินสั่งเป็นจังหวะ)
     p0 = hrp.Position
     JOY.channel = "MOVETO"
     pcall(function() hum:MoveTo(p0 + Vector3.new(18, 0, 18)) end)
     task.wait(1.2)
-    if (hrp.Position - p0).Magnitude > 5 then
-        JOY.channel = "MOVETO"; JOY.calibrating = false; return JOY.channel
-    end
+    if JOY.gen ~= token or not S.running then return "CANCELLED" end
+    if not hrp.Parent then return "NONE" end
+    if (hrp.Position - p0).Magnitude > 5 then return "MOVETO" end
 
-    JOY.channel = "BLOCKED"; JOY.calibrating = false
-    if not JOY.reason then JOY.reason = "no channel moved" end
+    JOY.reason = JOY.reason or "no channel moved"
+    return "BLOCKED"
+end
+
+local function calibrateJoy()
+    local now = os.clock()
+    if JOY.calibrating and now - (JOY.calibStart or 0) < CFG.JoyCalibTimeout then
+        return JOY.channel
+    end
+    JOY.gen += 1
+    local token = JOY.gen
+    JOY.calibrating = true
+    JOY.calibStart = now
+    S.lastCalib = now
+    JOY_RELEASE()
+    task.spawn(function()
+        local ok, result = pcall(calibrateJoyRaw, token)
+        if JOY.gen ~= token then return end
+        if not ok then
+            JOY.channel, JOY.reason = "NONE", "calibration error"
+            warn("[NEWTJ] Joy calibration: " .. tostring(result))
+        elseif result and result ~= "CANCELLED" then
+            JOY.channel = result
+        end
+        JOY.calibrating = false
+        JOY.dir = Vector3.zero
+    end)
     return JOY.channel
 end
+
+connect(player.CharacterAdded, function()
+    JOY.gen += 1
+    JOY.calibrating = false
+    JOY.dir = Vector3.zero
+    JOY.channel = "NONE"
+    rigChar, rigHum, rigRoot = nil, nil, nil
+end)
+
 
 -- ===================== WORLD INDEX =====================
 local WorldIndex = { enemies = {}, safeZones = {} }
@@ -868,7 +935,16 @@ end
 local function think()
     local _, hum, hrp = getChar()
     if not hum or not hrp or hum.Health <= 0 then return end
-    if JOY.calibrating then return end
+    if JOY.calibrating then
+        if os.clock() - (JOY.calibStart or 0) > CFG.JoyCalibTimeout then
+            JOY.gen += 1
+            JOY.calibrating = false
+            JOY.dir = Vector3.zero
+            JOY.channel, JOY.reason = "NONE", "calibration timeout"
+        else
+            return
+        end
+    end
     local now = os.clock()
     -- v6.5: ถ้า JOY.channel ยังค้าง "NONE" เกิน 6 วิ ให้ calibrate ใหม่ทันที
     -- (เดิม channel NONE จะโยนงานให้ MoveTo หรือ Move(zero) ทั้งคู่ไม่เข้าจอยสวิทช์ แล้วค้างเงียบ)
@@ -1047,8 +1123,6 @@ local function setFullAuto(enabled)
     if not enabled then
         S.state = "IDLE"
         JOY_RELEASE()
-        local _, h, r = getChar()
-        if h and r then pcall(function() h:MoveTo(r.Position) end) end
     end
     refreshUi()
 end

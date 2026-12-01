@@ -23,4 +23,4 @@
 1. ตั้ง `Settings → Actions → Workflow permissions → Read and write`
 2. Actions → apply-walk-v68 → phase=p1, dry_run=true (ตรวจก่อน)
 3. ถ้า `[OK]` → รันซ้ำด้วย dry_run=false
-4. ดึงไฟล์ใหม่ไปเทสต์ในเกม
+4. ดึงไฟล์ใหม่ไปเทสต์ในเกม| 2026-12-01 17:59 | P1 | Main.lua | applied by patcher |
