@@ -14,7 +14,7 @@ on:
         default: true
       target:
         description: "ไฟล์สคริปต์"
-        default: NEWTJ-HUNT-MODE.lua
+        default: Main.lua
 
 permissions:
   contents: write
