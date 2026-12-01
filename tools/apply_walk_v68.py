@@ -135,6 +135,14 @@ local function calibrateJoy()
     end)
     return JOY.channel
 end
+
+connect(player.CharacterAdded, function()
+    JOY.gen += 1
+    JOY.calibrating = false
+    JOY.dir = Vector3.zero
+    JOY.channel = "NONE"
+    rigChar, rigHum, rigRoot = nil, nil, nil
+end)
 '''
 
 THINK_GUARD = '''    if JOY.calibrating then
