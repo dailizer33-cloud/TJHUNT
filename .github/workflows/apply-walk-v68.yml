@@ -1,0 +1,90 @@
+name: apply-walk-v68
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "WALK CORE phase"
+        type: choice
+        default: p1
+        options: [p1, p2, p3, p4, p5, p6]
+      dry_run:
+        description: "ตรวจอย่างเดียว ไม่ commit"
+        type: boolean
+        default: true
+      target:
+        description: "ไฟล์สคริปต์"
+        default: NEWTJ-HUNT-MODE.lua
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tjhunt-walk-v68
+  cancel-in-progress: false
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate target
+        env:
+          TARGET: ${{ inputs.target }}
+        shell: bash
+        run: |
+          case "$TARGET" in
+            ""|/*|..|../*|*/../*|*/..)
+              echo "[FAIL] Invalid target path"
+              exit 1
+              ;;
+          esac
+          test -f "$TARGET" || {
+            echo "[FAIL] Target file not found: $TARGET"
+            exit 1
+          }
+
+      - name: Verify patch implementation exists
+        run: |
+          test -f tools/apply_walk_v68.py
+          test -f tools/patches.py
+          test -f tools/lua_p1_joy.txt
+          test -f tools/lua_p1_calib.txt
+          test -f tools/lua_p1_think.txt
+
+      - name: Apply phase
+        env:
+          PHASE: ${{ inputs.phase }}
+          TARGET: ${{ inputs.target }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python tools/apply_walk_v68.py --phase "$PHASE" --file "$TARGET" --check
+          else
+            python tools/apply_walk_v68.py --phase "$PHASE" --file "$TARGET"
+          fi
+
+      - name: Commit
+        if: ${{ !inputs.dry_run }}
+        env:
+          PHASE: ${{ inputs.phase }}
+          TARGET: ${{ inputs.target }}
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "$TARGET"
+          if [ -f docs/HANDOFF.md ]; then
+            git add -- docs/HANDOFF.md
+          fi
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+            exit 0
+          fi
+          git commit -m "walk(v6.8): $PHASE via apply_walk_v68"
+          git push
