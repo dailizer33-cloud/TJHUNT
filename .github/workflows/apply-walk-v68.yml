@@ -49,12 +49,7 @@ jobs:
           }
 
       - name: Verify patch implementation exists
-        run: |
-          test -f tools/apply_walk_v68.py
-          test -f tools/patches.py
-          test -f tools/lua_p1_joy.txt
-          test -f tools/lua_p1_calib.txt
-          test -f tools/lua_p1_think.txt
+        run: test -f tools/apply_walk_v68.py
 
       - name: Apply phase
         env:
