@@ -6,7 +6,7 @@ Repository setup for the staged WALK CORE upgrade from v6.7 to v6.8.
 
 - P1–P6 workflow definition: staged in `.github/workflows/apply-walk-v68.yml`.
 - Implementation files under `tools/`: pending verified source.
-- `NEWTJ-HUNT-MODE.lua`: upload the exact `NEWTJ-HUNT-MODE-v6.7-FIXED.txt` source as this filename; do not edit its contents before patching.
+- `Main.lua`: the uploaded `Main.lua` is confirmed as the v6.7 base source; preserve its contents before patching; do not edit its contents before patching.
 
 ## Safety
 
