@@ -1,182 +1,226 @@
 #!/usr/bin/env python3
-"""TJHUNT - WALK CORE v6.8 patcher (idempotent, indentation-agnostic).
-  python tools/apply_walk_v68.py --phase p1 [--file Main.lua] [--check]
-P1 = hold core (RenderStep+Heartbeat) + cached rig + calibrate guard
-P2..P6 = planned (see docs/PLAN-v6.8-WALK.md)
-"""
-import argparse, datetime, pathlib, re, sys, textwrap
+"""TJHUNT WALK CORE v6.8 P1 patcher. Safe dry-run, exact-anchor and idempotent."""
+import argparse
+import datetime
+import pathlib
+import re
+import sys
 
-MARK = {p: "-- [WALK68:%s]" % p.upper() for p in ("p1", "p2", "p3", "p4", "p5", "p6")}
+MARK = "-- [WALK68:P1]"
 
-def sub1(src, pattern, build, tag):
-    hits = list(re.finditer(pattern, src, re.M | re.S))
-    if len(hits) != 1:
-        raise ValueError("[FAIL] " + tag + ": expected 1 anchor, found " + str(len(hits)))
-    m = hits[0]
-    return src[:m.start()] + build(m) + src[m.end():]
+CFG_KEYS = """    JoyHoldPriority = 3000,
+    JoyUseHeartbeat = true,
+    JoyUsePreSim = false,
+    JoyCalibTimeout = 8,"""
 
-def block(base, body):
-    lines = textwrap.dedent(body).strip("\n").split("\n")
-    return "\n".join(base + ln if ln.strip() else "" for ln in lines)
+CFG_CLAMP = """    cfg.JoyHoldPriority = math.floor(clampNumber(cfg.JoyHoldPriority, 2000, 3500, 3000))
+    cfg.JoyUseHeartbeat = cfg.JoyUseHeartbeat == true
+    cfg.JoyUsePreSim = cfg.JoyUsePreSim == true
+    cfg.JoyCalibTimeout = clampNumber(cfg.JoyCalibTimeout, 2, 20, 8)"""
 
-CFG_KEYS = '''
--- ===== WALK68 (v6.8) =====
-JoyHoldPriority = 3000,
-JoyUseHeartbeat = true,
-JoyUsePreSim = false,
-JoyCalibTimeout = 8,
-'''
-
-CFG_CLAMP = '''
-cfg.JoyHoldPriority = clampNumber(cfg.JoyHoldPriority, 301, 100000, 3000)
-cfg.JoyCalibTimeout = clampNumber(cfg.JoyCalibTimeout, 3, 30, 8)
-cfg.JoyUseHeartbeat = cfg.JoyUseHeartbeat ~= false
-cfg.JoyUsePreSim = cfg.JoyUsePreSim == true
-'''
-
-JOY_BLOCK = '''
--- ============ HUMAN JOYSTICK LAYER (v6.8 WALK CORE) ============
--- [WALK68:P1] hold core: cached rig + dual writer (RenderStep + Heartbeat)
+JOY_BLOCK = r'''-- ===================== HUMAN JOYSTICK LAYER (WALK CORE v6.8) =====================
+-- [WALK68:P1] Cached rig + hold writer + asynchronous generation-fenced calibration.
 local JOY = {
-  dir = Vector3.zero, channel = "NONE", calibrating = false, reason = nil,
-  gen = 0, calibStart = 0,
+    dir = Vector3.zero, channel = "NONE", calibrating = false, reason = nil,
+    gen = 0, calibStart = 0,
 }
-function JOY_RELEASE() JOY.dir = Vector3.zero end
 
 local rigChar, rigHum, rigRoot = nil, nil, nil
 local function joyRig()
-  local c = player.Character
-  if c ~= rigChar then
-    rigChar = c
-    rigHum = c and c:FindFirstChildOfClass("Humanoid") or nil
-    rigRoot = c and c:FindFirstChild("HumanoidRootPart") or nil
-  end
-  if rigHum and not rigHum.Parent then
-    rigChar, rigHum, rigRoot = nil, nil, nil
-    return nil, nil
-  end
-  return rigHum, rigRoot
+    local char = player.Character
+    if char ~= rigChar or not rigHum or rigHum.Parent ~= char
+        or not rigRoot or rigRoot.Parent ~= char then
+        rigChar = char
+        rigHum = char and char:FindFirstChildOfClass("Humanoid") or nil
+        rigRoot = char and char:FindFirstChild("HumanoidRootPart") or nil
+    end
+    return rigHum, rigRoot
 end
 
-local function applyHold()
-  if not S.running or not S.fullAuto or JOY.channel ~= "MOVE" then return end
-  local hum = joyRig()
-  if not hum or hum.Health <= 0 or hum.PlatformStand or hum.Sit then return end
-  hum:Move(JOY.dir, false)
+function JOY_RELEASE()
+    JOY.dir = Vector3.zero
 end
 
-RunService:BindToRenderStep("NEWTJ_Joy", CFG.JoyHoldPriority, applyHold)
-if CFG.JoyUseHeartbeat then connect(RunService.Heartbeat, applyHold) end
+local function applyJoyHold()
+    if not S.running or not S.fullAuto or JOY.channel ~= "MOVE" then return end
+    local hum = joyRig()
+    if hum and hum.Health > 0 and not hum.PlatformStand and not hum.Sit then
+        pcall(function() hum:Move(JOY.dir, false) end)
+    end
+end
+
+RunService:BindToRenderStep("NEWTJ_Joy", CFG.JoyHoldPriority, applyJoyHold)
+if CFG.JoyUseHeartbeat then
+    connect(RunService.Heartbeat, applyJoyHold)
+end
 if CFG.JoyUsePreSim then
-  local okPre, preSig = pcall(function() return RunService.PreSimulation end)
-  if okPre and preSig then connect(preSig, applyHold) end
+    local okPre, preSignal = pcall(function() return RunService.PreSimulation end)
+    if okPre and preSignal then connect(preSignal, applyJoyHold) end
 end
-'''
 
-CALIB_WRAPPER = '''
--- [WALK68:P1] calibrate guard: single-flight + pcall + clear flag every exit
-local function calibrateJoy()
-  local now = os.clock()
-  if JOY.calibrating and now - (JOY.calibStart or 0) < CFG.JoyCalibTimeout then return JOY.channel end
-  JOY.gen += 1
-  JOY.calibrating = true
-  JOY.calibStart = now
-  S.joyCalStart = now
-  JOY_RELEASE()
-  local ok, res = pcall(calibrateJoyRaw)
-  JOY.calibrating = false
-  if not ok then
-    JOY.channel, JOY.reason = "NONE", "calib error"
-    JOY_RELEASE()
-    warn("[NEWTJ] calibrate failed: " .. tostring(res))
-    return JOY.channel
-  end
-  return res
-end
-'''
-
-THINK_GUARD = '''
-if JOY.calibrating then
-  if os.clock() - (JOY.calibStart or 0) > CFG.JoyCalibTimeout then
-    JOY.calibrating = false
-    JOY.channel, JOY.reason = "NONE", "calib timeout"
-  else
-    return
-  end
-end
-'''
-
-S_KEYS = 'joyCalStart = 0, joyOvr = 0, joyWall = 0, joySw = 0,'
-
-def phase_p1(src):
-    src = sub1(src, r"^([ \t]*)DirectWalkDist\s*=\s*45,[ \t]*$",
-               lambda m: m.group(0) + "\n" + block(m.group(1), CFG_KEYS), "cfg keys")
-    src = sub1(src, r"^([ \t]*)cfg\.DirectWalkDist\s*=\s*clampNumber\(cfg\.DirectWalkDist,\s*10,\s*120,\s*45\)[ \t]*$",
-               lambda m: m.group(0) + "\n" + block(m.group(1), CFG_CLAMP), "cfg clamp")
-    src = sub1(src, r"^([ \t]*)lastCalib\s*=\s*0,\s*roamLastDir\s*=\s*nil,[ \t]*$",
-               lambda m: m.group(0) + "\n" + m.group(1) + S_KEYS, "S keys")
-    src = sub1(src, r"^([ \t]*)local JOY\s*=\s*\{.*?(?=^[ \t]*local function driveTo\()",
-               lambda m: block(m.group(1), JOY_BLOCK) + "\n\n", "joy region")
-    src = sub1(src, r"^([ \t]*)local function calibrateJoy\(\)[ \t]*$",
-               lambda m: m.group(1) + "local function calibrateJoyRaw()", "calib rename")
-    src = sub1(src, r"^([ \t]*)-- =+ WORLD INDEX =+[ \t]*$",
-               lambda m: block(m.group(1), CALIB_WRAPPER) + "\n\n" + m.group(0), "calib wrapper")
-    src = sub1(src, r"^([ \t]*)if JOY\.calibrating then return end[ \t]*$",
-               lambda m: block(m.group(1), THINK_GUARD), "think guard")
-    for a, b in (("HUNT MODE v6.7 · RUN", "HUNT MODE v6.8 · WALK"),
-                 ("[NEWTJ HUNT MODE v6.7] Loaded!", "[NEWTJ HUNT MODE v6.8] Loaded!")):
-        src = src.replace(a, b, 1)
-    return src
-
-PHASES = {"p1": phase_p1}
-
-def handoff(root, phase, name, dry):
-    p = root / "docs" / "HANDOFF.md"
-    if dry:
+local function driveTo(hum, hrp, point)
+    local flat = (point - hrp.Position) * Vector3.new(1, 0, 1)
+    if flat.Magnitude <= 1 then
+        if JOY.channel == "MOVE" then JOY.dir = Vector3.zero end
         return
-    p.parent.mkdir(parents=True, exist_ok=True)
-    if not p.exists():
-        p.write_text("# HANDOFF - TJHUNT WALK CORE v6.8\n\n| UTC | phase | file | note |\n|---|---|---|---|\n", encoding="utf-8")
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
-    with p.open("a", encoding="utf-8") as f:
-        f.write("| %s | %s | %s | applied by tools/apply_walk_v68.py |\n" % (stamp, phase.upper(), name))
+    end
+    if JOY.channel == "MOVE" then
+        JOY.dir = flat.Unit
+    else
+        local now = os.clock()
+        if S.lastMoveToPos and (S.lastMoveToPos - point).Magnitude < 6
+            and now - (S.lastMoveTo or 0) < 0.5 then
+            return
+        end
+        S.lastMoveTo, S.lastMoveToPos = now, point
+        hum:MoveTo(point)
+    end
+end
+
+local function calibrateJoyRaw(token)
+    local hum, hrp = joyRig()
+    if not hum or not hrp then return "NONE" end
+    JOY.reason = nil
+    if hum.PlatformStand or hum.Sit then
+        pcall(function() hum.PlatformStand = false; hum.Sit = false end)
+    end
+    if hrp.Anchored then JOY.reason = "root anchored"; return "BLOCKED" end
+    local okOwn, owner = pcall(function() return hrp:GetNetworkOwner() end)
+    if okOwn and owner ~= player then JOY.reason = "server-owned" end
+
+    JOY_RELEASE()
+    local p0 = hrp.Position
+    JOY.channel = "MOVE"
+    JOY.dir = Vector3.new(18, 0, 18).Unit
+    task.wait(1.2)
+    if JOY.gen ~= token or not S.running then return "CANCELLED" end
+    JOY_RELEASE()
+    if not hrp.Parent then return "NONE" end
+    if (hrp.Position - p0).Magnitude > 5 then return "MOVE" end
+
+    p0 = hrp.Position
+    JOY.channel = "MOVETO"
+    pcall(function() hum:MoveTo(p0 + Vector3.new(18, 0, 18)) end)
+    task.wait(1.2)
+    if JOY.gen ~= token or not S.running then return "CANCELLED" end
+    if not hrp.Parent then return "NONE" end
+    if (hrp.Position - p0).Magnitude > 5 then return "MOVETO" end
+
+    JOY.reason = JOY.reason or "no channel moved"
+    return "BLOCKED"
+end
+
+local function calibrateJoy()
+    local now = os.clock()
+    if JOY.calibrating and now - (JOY.calibStart or 0) < CFG.JoyCalibTimeout then
+        return JOY.channel
+    end
+    JOY.gen += 1
+    local token = JOY.gen
+    JOY.calibrating = true
+    JOY.calibStart = now
+    S.lastCalib = now
+    JOY_RELEASE()
+    task.spawn(function()
+        local ok, result = pcall(calibrateJoyRaw, token)
+        if JOY.gen ~= token then return end
+        if not ok then
+            JOY.channel, JOY.reason = "NONE", "calibration error"
+            warn("[NEWTJ] Joy calibration: " .. tostring(result))
+        elseif result and result ~= "CANCELLED" then
+            JOY.channel = result
+        end
+        JOY.calibrating = false
+        JOY.dir = Vector3.zero
+    end)
+    return JOY.channel
+end
+'''
+
+THINK_GUARD = '''    if JOY.calibrating then
+        if os.clock() - (JOY.calibStart or 0) > CFG.JoyCalibTimeout then
+            JOY.gen += 1
+            JOY.calibrating = false
+            JOY.dir = Vector3.zero
+            JOY.channel, JOY.reason = "NONE", "calibration timeout"
+        else
+            return
+        end
+    end'''
+
+def replace_exact(src, old, new, label):
+    count = src.count(old)
+    if count != 1:
+        raise ValueError(f"[FAIL] {label}: expected 1 anchor, found {count}")
+    return src.replace(old, new, 1)
+
+def patch_p1(src):
+    if MARK in src:
+        return src
+    src = replace_exact(src, "    DirectWalkDist = 45,", "    DirectWalkDist = 45,\n" + CFG_KEYS, "CFG keys")
+    src = replace_exact(
+        src,
+        "    cfg.DirectWalkDist = clampNumber(cfg.DirectWalkDist, 10, 120, 45)",
+        "    cfg.DirectWalkDist = clampNumber(cfg.DirectWalkDist, 10, 120, 45)\n" + CFG_CLAMP,
+        "CFG clamp",
+    )
+    start = "-- ===================== HUMAN JOYSTICK LAYER (v6.3 + v6.4 watchdog) ====================="
+    end = "-- ===================== WORLD INDEX ====================="
+    if src.count(start) != 1 or src.count(end) != 1:
+        raise ValueError("[FAIL] JOY region: expected 1 start and 1 end anchor")
+    a = src.index(start)
+    b = src.index(end, a)
+    if b <= a:
+        raise ValueError("[FAIL] JOY region: invalid anchor order")
+    src = src[:a] + JOY_BLOCK + "\n\n" + src[b:]
+    src = replace_exact(src, "    if JOY.calibrating then return end", THINK_GUARD, "think timeout guard")
+    old_off = """        JOY_RELEASE()
+        local _, h, r = getChar()
+        if h and r then pcall(function() h:MoveTo(r.Position) end) end"""
+    src = replace_exact(src, old_off, "        JOY_RELEASE()", "manual joystick release")
+    if MARK not in src or "local function calibrateJoyRaw(token)" not in src:
+        raise ValueError("[FAIL] P1 sanity: required calibration markers missing")
+    return src
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", required=True, choices=sorted(MARK))
+    ap.add_argument("--phase", required=True, choices=("p1", "p2", "p3", "p4", "p5", "p6"))
     ap.add_argument("--file", default="Main.lua")
-    ap.add_argument("--check", action="store_true", help="dry run, no write")
-    a = ap.parse_args()
-    if a.phase not in PHASES:
-        print("[TODO] phase %s not implemented yet (see docs/PLAN-v6.8-WALK.md)" % a.phase)
+    ap.add_argument("--check", action="store_true")
+    args = ap.parse_args()
+    if args.phase != "p1":
+        print(f"[TODO] phase {args.phase} is not implemented yet")
         return 0
-    path = pathlib.Path(a.file)
-    if not path.exists():
-        print("[FAIL] file not found: %s" % path)
-        return 1
-    src = path.read_text(encoding="utf-8").replace("\r\n", "\n")
-    if MARK[a.phase] in src:
-        print("[SKIP] %s already applied to %s" % (a.phase.upper(), path.name))
-        return 0
+    path = pathlib.Path(args.file)
+    if not path.is_file():
+        print(f"[FAIL] file not found: {path}", file=sys.stderr)
+        return 2
+    original = path.read_text(encoding="utf-8")
     try:
-        out = PHASES[a.phase](src)
-    except ValueError as e:
-        print(str(e))
+        updated = patch_p1(original)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 1
-    if MARK[a.phase] not in out or len(out) <= len(src):
-        print("[FAIL] sanity check failed")
-        return 1
-    print("[OK] %s: %d -> %d chars, %d anchors patched" % (a.phase.upper(), len(src), len(out), out.count(MARK[a.phase])))
-    if a.check:
+    if updated == original:
+        print("[SKIP] P1 already applied; no changes")
+        return 0
+    print(f"[OK] P1: {len(original)} -> {len(updated)} chars, 5 anchors patched")
+    if args.check:
         print("[CHECK] dry run, nothing written")
         return 0
-    bak = path.with_suffix(path.suffix + ".bak")
-    if not bak.exists():
-        bak.write_text(src, encoding="utf-8")
-    path.write_text(out, encoding="utf-8", newline="\n")
-    handoff(path.parent, a.phase, path.name, a.check)
-    print("[WRITE] %s (+ backup %s)" % (path, bak.name))
+    backup = path.with_suffix(path.suffix + ".bak")
+    if not backup.exists():
+        backup.write_text(original, encoding="utf-8")
+    path.write_text(updated, encoding="utf-8", newline="\n")
+    handoff = path.parent / "docs" / "HANDOFF.md"
+    handoff.parent.mkdir(parents=True, exist_ok=True)
+    if not handoff.exists():
+        handoff.write_text("# HANDOFF - TJHUNT WALK CORE v6.8\n\n| UTC | phase | file | note |\n|---|---|---|---|\n", encoding="utf-8")
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
+    with handoff.open("a", encoding="utf-8") as stream:
+        stream.write(f"| {stamp} | P1 | {path.name} | applied by patcher |\n")
+    print(f"[WRITE] {path} (backup: {backup.name})")
     return 0
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
