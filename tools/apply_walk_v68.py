@@ -10,6 +10,7 @@ MARK = "-- [WALK68:P1]"
 MARK3 = "-- [WALK68:P3]"
 MARK3B = "-- [WALK68:P3B]"
 MARK3C = "-- [WALK68:P3C]"
+MARK3D = "-- [WALK68:P3D]"
 
 CFG_KEYS = """    JoyHoldPriority = 3000,
     JoyUseHeartbeat = true,
@@ -546,6 +547,37 @@ def patch_p3c(src):
         raise ValueError("[FAIL] P3C sanity: required markers missing")
     return src
 
+def patch_p3d(src):
+    if MARK3D in src:
+        return src
+    steps = [
+        (
+            "                S.roamLastDir = a + GOLD -- \u0e23\u0e2d\u0e1a\u0e2b\u0e19\u0e49\u0e32\u0e40\u0e23\u0e34\u0e48\u0e21\u0e17\u0e34\u0e28\u0e43\u0e2b\u0e21\u0e48\u0e15\u0e48\u0e2d\u0e08\u0e32\u0e01\u0e23\u0e2d\u0e1a\u0e40\u0e01\u0e48\u0e32 \u0e04\u0e23\u0e2d\u0e1a\u0e04\u0e25\u0e38\u0e21\u0e17\u0e31\u0e49\u0e07\u0e41\u0e21\u0e1e",
+            "                -- [WALK68:P3D] \u0e08\u0e33\u0e17\u0e34\u0e28\u0e17\u0e35\u0e48\u0e40\u0e14\u0e34\u0e19\u0e08\u0e23\u0e34\u0e07\u0e44\u0e27\u0e49\u0e40\u0e14\u0e34\u0e19\u0e15\u0e48\u0e2d\u0e43\u0e2b\u0e49\u0e15\u0e23\u0e07 (\u0e40\u0e14\u0e34\u0e21\u0e1a\u0e27\u0e01 golden angle 137\u00b0 \u0e17\u0e38\u0e01\u0e23\u0e2d\u0e1a \u0e17\u0e33\u0e43\u0e2b\u0e49\u0e27\u0e01\u0e01\u0e25\u0e31\u0e1a)\n                S.roamLastDir = a",
+            "keep forward heading",
+        ),
+        (
+            "        if S.target and not targetAlive(S.target) then S.target = nil; S.pathPoints = nil end",
+            "        if S.target and not targetAlive(S.target) then S.target = nil; S.pathPoints = nil; S.roamPoint = nil end",
+            "fresh roam point after kill",
+        ),
+        (
+            "            S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; return false",
+            "            S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; S.roamPoint = nil; return false",
+            "fresh roam point on goal fail",
+        ),
+        (
+            "        S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; S.pathPoints = nil; return false",
+            "        S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; S.pathPoints = nil; S.roamPoint = nil; return false",
+            "fresh roam point on walk fail",
+        ),
+    ]
+    for old, new, label in steps:
+        src = replace_exact(src, old, new, label)
+    if MARK3D not in src:
+        raise ValueError("[FAIL] P3D sanity: required markers missing")
+    return src
+
 def patch_p1(src):
     if MARK in src:
         return src
@@ -576,11 +608,11 @@ def patch_p1(src):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", required=True, choices=("p1", "p2", "p3", "p3b", "p3c", "p4", "p5", "p6"))
+    ap.add_argument("--phase", required=True, choices=("p1", "p2", "p3", "p3b", "p3c", "p3d", "p4", "p5", "p6"))
     ap.add_argument("--file", default="Main.lua")
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
-    patchers = {"p1": patch_p1, "p3": patch_p3, "p3b": patch_p3b, "p3c": patch_p3c}
+    patchers = {"p1": patch_p1, "p3": patch_p3, "p3b": patch_p3b, "p3c": patch_p3c, "p3d": patch_p3d}
     patch = patchers.get(args.phase)
     if patch is None:
         print(f"[TODO] phase {args.phase} is not implemented yet")

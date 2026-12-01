@@ -790,7 +790,8 @@ local function pickRoamPoint()
                 and math.abs(hit.Position.Y - feetY) <= climb
                 and not isSafeZoneAt(c, 12)
                 and hasGroundAhead(hit.Position, (hit.Position - hrp.Position).Unit) then
-                S.roamLastDir = a + GOLD -- รอบหน้าเริ่มทิศใหม่ต่อจากรอบเก่า ครอบคลุมทั้งแมพ
+                -- [WALK68:P3D] จำทิศที่เดินจริงไว้เดินต่อให้ตรง (เดิมบวก golden angle 137° ทุกรอบ ทำให้วกกลับ)
+                S.roamLastDir = a
                 return hit.Position
             elseif hit then
                 local score = -math.abs(hit.Position.Y - feetY) - (hit.Position - hrp.Position).Magnitude * 0.01
@@ -869,11 +870,11 @@ local function engage(hrp)
         S.behindMode = true
         goal = behindPoint(inst, radius)
         if not goal then
-            S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; return false
+            S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; S.roamPoint = nil; return false
         end
     end
     if not walkTo(goal, inst) then
-        S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; S.pathPoints = nil; return false
+        S.blacklist[inst] = os.clock() + CFG.BlacklistTime; S.target = nil; S.pathPoints = nil; S.roamPoint = nil; return false
     end
     return dist > radius + CFG.AttackRange
 end
@@ -1058,7 +1059,7 @@ local function think()
             S.target = nil; S.pathPoints = nil; S.roamPoint = nil
             JOY_RELEASE()
         end
-        if S.target and not targetAlive(S.target) then S.target = nil; S.pathPoints = nil end
+        if S.target and not targetAlive(S.target) then S.target = nil; S.pathPoints = nil; S.roamPoint = nil end
         if now >= S.retargetAt then
             local cand, isBoss = pickTarget()
             if cand ~= S.target then S.pathPoints = nil; S.pathGoal = nil; S.behindMode = false end

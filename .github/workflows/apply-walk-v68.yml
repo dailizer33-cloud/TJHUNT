@@ -7,7 +7,7 @@ on:
         description: "WALK CORE phase"
         type: choice
         default: p1
-        options: [p1, p2, p3, p3b, p3c, p4, p5, p6]
+        options: [p1, p2, p3, p3b, p3c, p3d, p4, p5, p6]
       dry_run:
         description: "ตรวจอย่างเดียว ไม่ commit"
         type: boolean
